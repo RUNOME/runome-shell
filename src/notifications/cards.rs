@@ -4,11 +4,10 @@ use std::collections::HashMap;
 
 use jiff::{Timestamp, Unit};
 use rmutter::Texture;
-use rtk::{Align, Canvas, Rect, Size, TextStyle, Weight};
+use rtk::{Align, Canvas, Rect, Size, TextStyle, Weight, apps::AppSystem};
 
 use super::{Notification, Tray};
 use crate::{
-    app_system::AppSystem,
     layout::PANEL_HEIGHT,
     painter::{Cached, Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
     scene::Scene,

@@ -17,11 +17,10 @@ use rnome_settings_daemon::{
     client::{SettingsLink, bluetooth::BluetoothRequest},
     settings::{MAX_POINTER_SPEED, layout_parts},
 };
-use rtk::{Point, Rect, Size};
+use rtk::{Point, Rect, Size, apps::AppSystem};
 use tracing::{debug, error, warn};
 
 use crate::{
-    app_system::{AppSystem, SETTINGS_APP},
     background::Background,
     devices::{Devices, players::PlayerCommand},
     end_dialog::{EndDialog, EndDialogPicture},
@@ -31,7 +30,7 @@ use crate::{
     login::{LoginEvent, LoginWatch},
     menus::{CalendarContent, Menu, Menus, message_area},
     notifications::{self, Cards, CloseReason, DEFAULT_ACTION, ListView, NotificationEvent, NotificationServer, Tray},
-    overview::{Overview, OverviewContext},
+    overview::{Overview, OverviewContext, SETTINGS_APP},
     painter::{Cached, Look, Painter},
     panel::{Notice, Panel, PanelContent, clock_text},
     permission::Permissions,
@@ -428,7 +427,7 @@ impl RnomeShell {
         if let Some(old) = self.last_window(compositor, app) {
             compositor.close_window(old);
         }
-        let mut command = self.apps.apps()[app].command.clone();
+        let mut command = self.apps.apps()[app].command();
         command.push(page.argument().to_owned());
         compositor.launch(&command);
         self.overview.hide();
@@ -685,7 +684,7 @@ impl RnomeShell {
     }
 
     fn launch(&mut self, compositor: &mut Compositor, app: usize) {
-        compositor.launch(&self.apps.apps()[app].command);
+        compositor.launch(&self.apps.apps()[app].command());
         self.overview.hide();
     }
 

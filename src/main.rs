@@ -1,6 +1,5 @@
 //! The RNOME desktop shell.
 
-mod app_system;
 mod background;
 mod devices;
 mod dialog_parts;

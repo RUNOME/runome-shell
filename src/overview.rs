@@ -7,11 +7,9 @@ use std::{
 
 use rlibadwaita::{Animation, Easing};
 use rmutter::{Compositor, Texture, WindowId};
-use rtk::{Align, Color, Point, Rect, Size, TextStyle};
+use rtk::{Align, Color, Point, Rect, Size, TextStyle, apps::AppSystem};
 
 use crate::{
-    app_system::AppSystem,
-    app_system::SETTINGS_APP,
     background::Background,
     layout::{Grid, OverviewLayout, stage, to_rect},
     painter::{Cached, Look, Painter, TEXT_SIZE},
@@ -35,6 +33,8 @@ const PREVIEW_ICON_SIZE: f32 = 56.0;
 const CLOSE_SIZE: f32 = 32.0;
 /// Workspaces further away than this are off the screen.
 const VISIBLE_NEIGHBORS: f32 = 1.5;
+/// The desktop entry of the settings window.
+pub const SETTINGS_APP: &str = "org.rnome.Settings";
 /// Applications in the dash before the user changes it, as desktop entry names of which the first installed one counts.
 const FAVORITES: &[&[&str]] = &[
     &["firefox", "org.mozilla.firefox"],
