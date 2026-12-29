@@ -135,9 +135,6 @@ impl Permissions {
 #[cfg(test)]
 mod tests {
     use std::{
-        env, fs,
-        os::unix::fs::PermissionsExt,
-        path::PathBuf,
         sync::mpsc::{Sender, channel},
         time::{Duration, Instant},
     };
@@ -147,7 +144,7 @@ mod tests {
     use rmutter::Keysym;
 
     use super::*;
-    use crate::painter::Look;
+    use crate::{painter::Look, test_program::TestProgram};
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -164,22 +161,15 @@ echo FAILURE"#;
         permissions: Permissions,
         events: Sender<AgentEvent>,
         wakes: Receiver<()>,
-        program: PathBuf,
-    }
-
-    impl Drop for Desk {
-        fn drop(&mut self) {
-            fs::remove_file(&self.program).expect("the program is still there");
-        }
+        /// Kept until the test is over.
+        _program: TestProgram,
     }
 
     fn desk(name: &str, script: &str) -> Desk {
-        let program = env::temp_dir().join(format!("rnome-{name}-{}", std::process::id()));
-        fs::write(&program, format!("#!/bin/sh\n{script}\n")).expect("the folder for temporary files is writable");
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).expect("the file is ours");
+        let program = TestProgram::new(name, script);
         let places = HelperPlaces {
             socket: "/nonexistent/socket".into(),
-            programs: vec![program.clone()],
+            programs: vec![program.to_path_buf()],
         };
         let (events, received) = channel();
         let (waker, wakes) = channel();
@@ -188,7 +178,7 @@ echo FAILURE"#;
             permissions: Permissions::new(received, places, wake),
             events,
             wakes,
-            program,
+            _program: program,
         }
     }
 
@@ -216,7 +206,12 @@ echo FAILURE"#;
                     return;
                 }
                 let left = end.saturating_duration_since(Instant::now());
-                self.wakes.recv_timeout(left).expect("the helper answers in time");
+                let has_news = self.wakes.recv_timeout(left).is_ok();
+                assert!(
+                    has_news,
+                    "the helper stayed silent with the note {:?}",
+                    content.map(|content| content.note().to_owned())
+                );
                 self.permissions.follow(true);
             }
         }

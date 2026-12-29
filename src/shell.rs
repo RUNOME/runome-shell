@@ -10,11 +10,12 @@ use jiff::{ToSpan, ZonedDateTime, civil::Date};
 use rlibadwaita::ColorScheme;
 use rmutter::{
     Actor, Compositor, Insets, KeyPress, Keysym, Logical, MediaKey, MouseButton, Picture, PicturePart, Preferences,
-    Rectangle, Shell, ShellAction, Texture, TitleBar, WindowId,
+    Rectangle, ScreenMode, ScreenPreference, ScreenSide, ScreenTurn, Shell, ShellAction, Texture, TitleBar, WindowId,
 };
 use rnome_settings_daemon::{
     Settings,
     client::{SettingsLink, bluetooth::BluetoothRequest},
+    screens::{ScreenSettings, Side, Turn},
     settings::{MAX_POINTER_SPEED, layout_parts},
 };
 use rtk::{
@@ -141,6 +142,31 @@ fn input_method_command(id: &str) -> Vec<String> {
     chosen.map(App::command).unwrap_or_default()
 }
 
+fn screen_preference(chosen: &ScreenSettings) -> ScreenPreference {
+    ScreenPreference {
+        name: chosen.name.clone(),
+        is_main: chosen.is_main,
+        is_off: chosen.is_off,
+        side: match chosen.side {
+            Side::Left => ScreenSide::Left,
+            Side::Right => ScreenSide::Right,
+            Side::Above => ScreenSide::Above,
+            Side::Below => ScreenSide::Below,
+        },
+        turn: match chosen.turn {
+            Turn::None => ScreenTurn::None,
+            Turn::Left => ScreenTurn::Left,
+            Turn::Right => ScreenTurn::Right,
+            Turn::UpsideDown => ScreenTurn::UpsideDown,
+        },
+        mode: chosen.mode.map(|mode| ScreenMode {
+            width_px: mode.width_px,
+            height_px: mode.height_px,
+            refresh_mhz: mode.refresh_mhz,
+        }),
+    }
+}
+
 /// Returns what the compositor needs to know of the settings.
 fn preferences(settings: &Settings) -> Preferences {
     let (layout, variant) = layout_parts(&settings.keyboard_layout).unwrap_or_default();
@@ -151,6 +177,7 @@ fn preferences(settings: &Settings) -> Preferences {
         has_tap_to_click: settings.has_tap_to_click,
         keyboard_layout: (layout.to_owned(), variant.to_owned()),
         input_method: input_method_command(&settings.input_method),
+        screens: settings.screens.iter().map(screen_preference).collect(),
     }
 }
 
@@ -400,7 +427,7 @@ impl RnomeShell {
             PicturePart::Screen => self.picture_area = None,
             PicturePart::ActiveWindow => {
                 let window = compositor.focused_window().and_then(|id| compositor.window(id));
-                self.picture_area = window.map(|managed| to_rect(managed.frame()));
+                self.picture_area = window.map(|managed| to_rect(compositor.place_of(managed)));
             }
         }
         // The middle of a window decides which screen it is on.
@@ -1124,7 +1151,7 @@ impl Shell for RnomeShell {
         }
         self.paint_snap_preview(compositor, &mut scene);
         for window in compositor.windows_in(area).rev() {
-            scene.window(window.id(), to_rect(window.frame()));
+            scene.window(window.id(), to_rect(compositor.place_of(window)));
         }
         let start = (area.loc.x, area.loc.y);
         let wallpaper = self.background.wallpaper_elsewhere(start, screen.size(), &self.painter);

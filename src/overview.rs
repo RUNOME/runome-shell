@@ -259,7 +259,14 @@ impl Overview {
             // A window on another screen may still reach into this one, but has no preview here.
             .filter(|window| stage == stage::DESKTOP || context.compositor.is_on_main_screen(window))
             .filter(|window| stage > stage::DESKTOP || !window.is_minimized())
-            .map(|window| (window.id(), to_rect(window.frame()), window.app_id(), window.title()))
+            .map(|window| {
+                (
+                    window.id(),
+                    to_rect(context.compositor.place_of(window)),
+                    window.app_id(),
+                    window.title(),
+                )
+            })
             .collect();
         let frames: Vec<Rect> = windows.iter().map(|(_, frame, ..)| *frame).collect();
         // Previews are arranged in the shape the workspace has when the windows are picked.

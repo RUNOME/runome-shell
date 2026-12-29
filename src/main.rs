@@ -24,6 +24,8 @@ mod status;
 mod switcher;
 mod system_menu;
 mod targets;
+#[cfg(test)]
+mod test_program;
 mod title_bars;
 mod typing;
 mod unlock;

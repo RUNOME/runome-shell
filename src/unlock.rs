@@ -112,32 +112,26 @@ fn ask(program: &Path, password: &str) -> Answer {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt};
-
     use super::*;
+    use crate::test_program::TestProgram;
 
     /// Writes a program that accepts only the word "open".
-    fn fake_program(name: &str, on_wrong: &str) -> PathBuf {
-        let file = env::temp_dir().join(format!("{name}-{}", std::process::id()));
-        let script = format!("#!/bin/sh\nread -r word\n[ \"$word\" = open ] && exit 0\n{on_wrong}\n");
-        fs::write(&file, script).expect("the folder for temporary files is writable");
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).expect("the file is ours");
-        file
+    fn fake_program(name: &str, on_wrong: &str) -> TestProgram {
+        let script = format!("read -r word\n[ \"$word\" = open ] && exit 0\n{on_wrong}");
+        TestProgram::new(name, &script)
     }
 
     #[test]
     fn only_a_clean_success_opens_the_screen() {
-        let program = fake_program("rnome-unlock-refuses", "echo Locked for a minute; exit 1");
+        let program = fake_program("unlock-refuses", "echo Locked for a minute; exit 1");
         assert_eq!(ask(&program, "open"), Answer::Right);
         assert_eq!(ask(&program, "wrong"), Answer::Wrong("Locked for a minute".to_owned()));
-        fs::remove_file(program).expect("the file is ours");
     }
 
     #[test]
     fn a_crash_keeps_the_screen_locked() {
-        let program = fake_program("rnome-unlock-crashes", "kill -9 $$");
+        let program = fake_program("unlock-crashes", "kill -9 $$");
         assert!(matches!(ask(&program, "wrong"), Answer::Wrong(_)));
-        fs::remove_file(program).expect("the file is ours");
         assert!(matches!(ask(Path::new("/nonexistent"), "open"), Answer::Wrong(_)));
     }
 }
