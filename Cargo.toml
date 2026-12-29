@@ -13,6 +13,7 @@ rmutter = { path = "../rmutter" }
 rtk = { path = "../rtk" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
+zbus = "6"
 
 [lints.rust]
 unsafe_code = "deny"

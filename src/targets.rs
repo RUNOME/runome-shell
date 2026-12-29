@@ -3,6 +3,8 @@
 use rmutter::WindowId;
 use rtk::{Point, Rect};
 
+use crate::session::Ending;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     /// The workspace dots at the left of the panel.
@@ -14,7 +16,12 @@ pub enum Target {
     PreviousMonth,
     NextMonth,
     DarkStyle,
-    LogOut,
+    /// The button that shows or hides the ways to leave.
+    PowerButton,
+    Suspend,
+    Leave(Ending),
+    DialogCancel,
+    DialogConfirm,
     Search,
     Window(WindowId),
     CloseWindow(WindowId),
@@ -59,9 +66,9 @@ mod tests {
     #[test]
     fn the_front_part_wins() {
         let mut targets = Targets::default();
-        targets.add(Rect::new(10.0, 10.0, 10.0, 10.0), Target::LogOut);
+        targets.add(Rect::new(10.0, 10.0, 10.0, 10.0), Target::Clock);
         targets.add(Rect::new(0.0, 0.0, 100.0, 100.0), Target::Surface);
-        assert_eq!(targets.at(Point::new(15.0, 15.0)), Some(Target::LogOut));
+        assert_eq!(targets.at(Point::new(15.0, 15.0)), Some(Target::Clock));
         assert_eq!(targets.at(Point::new(50.0, 50.0)), Some(Target::Surface));
         assert_eq!(targets.at(Point::new(200.0, 0.0)), None);
     }

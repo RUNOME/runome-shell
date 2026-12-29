@@ -9,6 +9,7 @@ use crate::{
     painter::{Cached, Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
     panel::menu_rect,
     scene::Scene,
+    session::Ending,
     status::Status,
     targets::Target,
 };
@@ -58,6 +59,30 @@ pub struct SystemContent {
     pub look: Look,
     pub status: Status,
     pub hovered: Option<Target>,
+    /// The ways to leave, which are empty until the user asks for them.
+    pub power_items: &'static [Target],
+}
+
+/// Returns the ways to leave that work here.
+pub fn power_items(has_session: bool) -> &'static [Target] {
+    if has_session {
+        &[
+            Target::Suspend,
+            Target::Leave(Ending::Restart),
+            Target::Leave(Ending::PowerOff),
+            Target::Leave(Ending::LogOut),
+        ]
+    } else {
+        &[Target::Leave(Ending::LogOut)]
+    }
+}
+
+fn power_item_name(item: Target) -> String {
+    match item {
+        // The dots say that a question follows.
+        Target::Leave(ending) => format!("{}…", ending.name()),
+        _ => "Suspend".to_owned(),
+    }
 }
 
 #[derive(Default)]
@@ -179,20 +204,29 @@ fn draw_calendar(content: &CalendarContent, places: &CalendarLayout, painter: &m
 struct SystemLayout {
     size: Size,
     battery: Rect,
-    log_out: Rect,
+    power: Rect,
+    /// The area behind the ways to leave.
+    power_list: Rect,
     dark_style: Rect,
     network: Rect,
 }
 
-fn system_layout() -> SystemLayout {
+fn system_layout(power_item_count: usize) -> SystemLayout {
     const TILE_SPACING: f32 = 12.0;
     let width = SYSTEM_WIDTH - PADDING * 2.0;
     let tile_width = (width - TILE_SPACING) / 2.0;
-    let tile_y = PADDING + BUTTON_SIZE + PADDING;
+    let list_y = PADDING + BUTTON_SIZE + PADDING;
+    let list_height = power_item_count as f32 * ROW_HEIGHT;
+    let tile_y = if power_item_count == 0 {
+        list_y
+    } else {
+        list_y + list_height + PADDING
+    };
     SystemLayout {
         size: Size::new(SYSTEM_WIDTH, tile_y + TILE_HEIGHT + PADDING),
         battery: Rect::new(PADDING, PADDING, width / 2.0, BUTTON_SIZE),
-        log_out: Rect::new(PADDING + width - BUTTON_SIZE, PADDING, BUTTON_SIZE, BUTTON_SIZE),
+        power_list: Rect::new(PADDING, list_y, width, list_height),
+        power: Rect::new(PADDING + width - BUTTON_SIZE, PADDING, BUTTON_SIZE, BUTTON_SIZE),
         network: Rect::new(PADDING, tile_y, tile_width, TILE_HEIGHT),
         dark_style: Rect::new(PADDING + tile_width + TILE_SPACING, tile_y, tile_width, TILE_HEIGHT),
     }
@@ -239,14 +273,15 @@ fn draw_system(content: &SystemContent, places: &SystemLayout, painter: &mut Pai
             .text
             .draw(&mut canvas, &format!("{}%", battery.percent), text, style);
     }
-    let is_hovered = content.hovered == Some(Target::LogOut);
+    let is_hovered = content.hovered == Some(Target::PowerButton) || !content.power_items.is_empty();
     round_button(
         &mut canvas,
         painter,
-        "system-log-out-symbolic",
-        places.log_out,
+        "system-shutdown-symbolic",
+        places.power,
         is_hovered,
     );
+    draw_power_list(&mut canvas, painter, content, places.power_list);
     let is_online = content.status.network != crate::status::Network::Offline;
     let network_name = match content.status.network {
         crate::status::Network::Wired => "Wired",
@@ -273,6 +308,29 @@ fn draw_system(content: &SystemContent, places: &SystemLayout, painter: &mut Pai
         is_dark,
     );
     Texture::new(&canvas)
+}
+
+/// Returns the place of one way to leave.
+fn power_row(list: Rect, index: usize) -> Rect {
+    Rect::new(list.x, list.y + index as f32 * ROW_HEIGHT, list.width, ROW_HEIGHT)
+}
+
+fn draw_power_list(canvas: &mut Canvas, painter: &mut Painter, content: &SystemContent, list: Rect) {
+    const LIST_RADIUS: f32 = 12.0;
+    if content.power_items.is_empty() {
+        return;
+    }
+    let palette = painter.palette();
+    canvas.fill_rounded(list, LIST_RADIUS, palette.control);
+    let style = TextStyle::new(TEXT_SIZE, palette.text);
+    for (index, item) in content.power_items.iter().enumerate() {
+        let row = power_row(list, index);
+        if content.hovered == Some(*item) {
+            canvas.fill_rounded(row, LIST_RADIUS, palette.control_hover);
+        }
+        let name_rect = Rect::new(row.x + PADDING, row.y, row.width - PADDING * 2.0, row.height);
+        painter.text.draw(canvas, &power_item_name(*item), name_rect, style);
+    }
 }
 
 impl Menus {
@@ -303,13 +361,18 @@ impl Menus {
         painter: &mut Painter,
         scene: &mut Scene,
     ) {
-        let places = system_layout();
+        let places = system_layout(content.power_items.len());
+        let power_items = content.power_items;
         let rect = menu_rect(button, places.size, screen_width);
         let texture = self
             .system
             .get(content, |content| draw_system(content, &places, painter));
         scene.picture(&texture, rect, 1.0);
-        scene.target(places.log_out.translated(rect.x, rect.y), Target::LogOut);
+        scene.target(places.power.translated(rect.x, rect.y), Target::PowerButton);
+        for (index, item) in power_items.iter().enumerate() {
+            let row = power_row(places.power_list, index);
+            scene.target(row.translated(rect.x, rect.y), *item);
+        }
         scene.target(places.dark_style.translated(rect.x, rect.y), Target::DarkStyle);
         scene.target(rect, Target::Surface);
     }

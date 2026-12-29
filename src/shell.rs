@@ -6,21 +6,27 @@ use std::{
 };
 
 use jiff::{ToSpan, ZonedDateTime, civil::Date};
-use rmutter::{Actor, Compositor, Insets, KeyPress, Keysym, MouseButton, Shell, ShellAction, Texture, WindowId};
+use rmutter::{
+    Actor, Compositor, Insets, KeyPress, Keysym, MouseButton, Shell, ShellAction, Texture, TitleBar, WindowId,
+};
 use rtk::{Point, Rect, Size};
+use tracing::error;
 
 use crate::{
     app_system::AppSystem,
     background::Background,
+    end_dialog::{EndDialog, EndDialogPicture},
     layout::{PANEL_HEIGHT, stage},
-    menus::{CalendarContent, Menu, Menus, SystemContent},
+    menus::{CalendarContent, Menu, Menus, SystemContent, power_items},
     overview::{Overview, OverviewContext},
     painter::{Cached, Look, Painter},
     panel::{Panel, PanelContent, clock_text},
     scene::Scene,
+    session::{Ending, SessionLink},
     status::Status,
     switcher::{Switcher, SwitcherItem},
     targets::{Target, Targets},
+    title_bars::TitleBars,
 };
 
 /// How often the battery and network are read.
@@ -36,10 +42,21 @@ pub struct RnomeShell {
     overview: Overview,
     switcher: Switcher,
     snap_preview: Cached<(Look, Size)>,
+    title_bars: TitleBars,
     targets: Targets,
     hovered: Option<Target>,
     pressed: Option<Target>,
     menu: Option<Menu>,
+    /// Whether the system menu shows the ways to leave.
+    is_power_open: bool,
+    /// The question that waits for an answer.
+    dialog: Option<EndDialog>,
+    dialog_picture: EndDialogPicture,
+    /// Whether the session program started this shell.
+    is_in_session: bool,
+    session: Option<SessionLink>,
+    /// A program to start with the desktop.
+    program: Vec<String>,
     /// Any day of the month the calendar shows.
     month: Date,
     status: Status,
@@ -52,7 +69,7 @@ pub struct RnomeShell {
 }
 
 impl RnomeShell {
-    pub fn new(wallpaper: Option<&Path>) -> Self {
+    pub fn new(wallpaper: Option<&Path>, program: Vec<String>, is_in_session: bool) -> Self {
         Self {
             painted_at: Instant::now(),
             painter: Painter::new(),
@@ -63,10 +80,17 @@ impl RnomeShell {
             overview: Overview::new(),
             switcher: Switcher::default(),
             snap_preview: Cached::default(),
+            title_bars: TitleBars::default(),
             targets: Targets::default(),
             hovered: None,
             pressed: None,
             menu: None,
+            is_power_open: false,
+            dialog: None,
+            dialog_picture: EndDialogPicture::default(),
+            is_in_session,
+            session: None,
+            program,
             month: ZonedDateTime::now().date(),
             status: Status::read(),
             status_read: Instant::now(),
@@ -118,7 +142,13 @@ impl RnomeShell {
                 let content = SystemContent {
                     look,
                     status: self.status,
-                    hovered: hovered.filter(|target| *target == Target::LogOut),
+                    hovered: hovered
+                        .filter(|target| matches!(target, Target::PowerButton | Target::Suspend | Target::Leave(_))),
+                    power_items: if self.is_power_open {
+                        power_items(self.session.is_some())
+                    } else {
+                        &[]
+                    },
                 };
                 self.menus
                     .paint_system(content, places.system, width, &mut self.painter, scene);
@@ -159,6 +189,7 @@ impl RnomeShell {
     fn toggle_menu(&mut self, menu: Menu) {
         self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
         self.month = ZonedDateTime::now().date();
+        self.is_power_open = false;
     }
 
     fn toggle_overview(&mut self, target: f32) {
@@ -202,7 +233,16 @@ impl RnomeShell {
             Target::PreviousMonth => self.month = self.month.first_of_month().saturating_sub(1.month()),
             Target::NextMonth => self.month = self.month.first_of_month().saturating_add(1.month()),
             Target::DarkStyle => self.painter.look.scheme = self.painter.look.scheme.toggled(),
-            Target::LogOut => compositor.quit(),
+            Target::PowerButton => self.is_power_open = !self.is_power_open,
+            Target::Suspend => {
+                self.menu = None;
+                if let Some(session) = &self.session {
+                    session.suspend();
+                }
+            }
+            Target::Leave(ending) => self.ask_to_leave(ending),
+            Target::DialogCancel => self.dialog = None,
+            Target::DialogConfirm => self.leave(compositor),
             Target::Window(id) => self.show_window(compositor, id),
             Target::CloseWindow(id) => compositor.close_window(id),
             Target::Workspace(index) => {
@@ -218,6 +258,23 @@ impl RnomeShell {
             Target::App(app) => self.launch(compositor, app),
             Target::GridPage(page) => self.overview.show_page(page),
             Target::Surface | Target::Search => {}
+        }
+    }
+
+    fn ask_to_leave(&mut self, ending: Ending) {
+        self.menu = None;
+        self.overview.hide();
+        self.dialog = Some(EndDialog::new(ending));
+    }
+
+    /// Ends the session the way the open dialog says.
+    fn leave(&mut self, compositor: &mut Compositor) {
+        let Some((ending, is_forced)) = self.dialog.as_mut().and_then(EndDialog::confirm) else {
+            return;
+        };
+        match &self.session {
+            Some(session) => session.end(ending, is_forced),
+            None => compositor.quit(),
         }
     }
 
@@ -303,6 +360,19 @@ fn until_next_minute(now: &ZonedDateTime) -> Duration {
 }
 
 impl Shell for RnomeShell {
+    fn started(&mut self, compositor: &mut Compositor) {
+        if self.is_in_session {
+            match SessionLink::start(compositor.waker()) {
+                Ok(session) => {
+                    session.report_ready(compositor.program_variables());
+                    self.session = Some(session);
+                }
+                Err(error) => error!(%error, "Could not talk to the session"),
+            }
+        }
+        compositor.launch(&self.program);
+    }
+
     fn insets(&self) -> Insets {
         Insets {
             top: PANEL_HEIGHT as i32,
@@ -317,7 +387,16 @@ impl Shell for RnomeShell {
         self.screen = screen;
         self.painter.look.scale = scale;
         self.refresh_status(now);
+        self.title_bars.keep(|id| compositor.window(id).is_some());
+        let refusal = self.session.as_ref().and_then(SessionLink::refusal);
+        if let Some((dialog, refusal)) = self.dialog.as_mut().zip(refusal) {
+            dialog.refused(refusal);
+        }
         let mut scene = Scene::default();
+        if let Some(dialog) = &self.dialog {
+            self.dialog_picture
+                .paint(dialog, screen, self.hovered, &mut self.painter, &mut scene);
+        }
         self.switcher.paint(screen, &mut self.painter, &mut scene);
         if self.overview.is_open() || !compositor.has_fullscreen_window() {
             self.paint_panel(compositor, &clock, &mut scene);
@@ -336,13 +415,18 @@ impl Shell for RnomeShell {
         scene.actors
     }
 
+    fn title_bar(&mut self, title_bar: TitleBar, scale: f32) -> Texture {
+        self.painter.look.scale = scale;
+        self.title_bars.picture(title_bar, &mut self.painter)
+    }
+
     fn is_animating(&self) -> bool {
         // The time now would miss the last step of an animation that ended after the frame was painted.
         self.overview.is_animating(self.painted_at)
     }
 
     fn has_keyboard(&self) -> bool {
-        self.overview.is_open() || self.menu.is_some() || self.switcher.is_open()
+        self.overview.is_open() || self.menu.is_some() || self.switcher.is_open() || self.dialog.is_some()
     }
 
     fn pointer_moved(&mut self, _compositor: &mut Compositor, position: Point) -> bool {
@@ -363,7 +447,9 @@ impl Shell for RnomeShell {
                         | Target::PreviousMonth
                         | Target::NextMonth
                         | Target::DarkStyle
-                        | Target::LogOut
+                        | Target::PowerButton
+                        | Target::Suspend
+                        | Target::Leave(_)
                         | Target::Clock
                         | Target::SystemMenu
                 )
@@ -400,7 +486,13 @@ impl Shell for RnomeShell {
     }
 
     fn key(&mut self, compositor: &mut Compositor, press: KeyPress) {
-        if self.switcher.is_open() {
+        if self.dialog.is_some() {
+            match press.key {
+                Keysym::Escape => self.dialog = None,
+                Keysym::Return | Keysym::KP_Enter => self.leave(compositor),
+                _ => {}
+            }
+        } else if self.switcher.is_open() {
             if press.key == Keysym::Escape {
                 self.switcher.finish();
             }
@@ -414,6 +506,10 @@ impl Shell for RnomeShell {
     }
 
     fn action(&mut self, compositor: &mut Compositor, action: ShellAction) {
+        // A question comes before everything except the end of what already runs.
+        if self.dialog.is_some() && !matches!(action, ShellAction::WorkspaceChanged | ShellAction::FinishSwitch) {
+            return;
+        }
         match action {
             ShellAction::ToggleOverview => self.toggle_overview(stage::WINDOWS),
             ShellAction::ToggleAppGrid => self.toggle_overview(stage::APPS),
@@ -443,7 +539,7 @@ mod tests {
 
     #[test]
     fn an_animation_that_ends_after_painting_gets_a_last_frame() {
-        let mut shell = RnomeShell::new(None);
+        let mut shell = RnomeShell::new(None, Vec::new(), false);
         shell.overview.show(stage::DESKTOP);
         shell.painted_at = Instant::now();
         std::thread::sleep(LONGER_THAN_ANIMATIONS);

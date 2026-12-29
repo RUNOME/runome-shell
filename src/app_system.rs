@@ -220,7 +220,15 @@ impl AppSystem {
                     .as_ref()
                     .is_some_and(|class| class.eq_ignore_ascii_case(app_id))
         };
-        self.apps.iter().position(matches)
+        // Older programs report the name of their program file.
+        let runs_as = |app: &App| {
+            let program = app.command.first().map(Path::new).and_then(Path::file_name);
+            program.is_some_and(|name| name.eq_ignore_ascii_case(app_id))
+        };
+        self.apps
+            .iter()
+            .position(matches)
+            .or_else(|| self.apps.iter().position(runs_as))
     }
 
     /// Returns the applications that fit a search, best first.
@@ -286,6 +294,21 @@ mod tests {
             split_command(r#""/opt/My App/run" --name "a \"b\"" 100%% %f"#),
             ["/opt/My App/run", "--name", "a \"b\"", "100%"]
         );
+    }
+
+    #[test]
+    fn windows_are_found_by_id_before_program_name() {
+        let runs = |name: &str, program: &str| App {
+            command: vec![program.to_owned()],
+            ..app(name, "")
+        };
+        let system = AppSystem::from_apps(vec![
+            runs("Other", "editor"),
+            runs("Editor", "/usr/bin/gnome-text-editor"),
+        ]);
+        assert_eq!(system.of_window("editor"), Some(0));
+        assert_eq!(system.of_window("gnome-text-editor"), Some(0));
+        assert_eq!(system.of_window("unknown"), None);
     }
 
     #[test]

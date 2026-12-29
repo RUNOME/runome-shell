@@ -2,16 +2,19 @@
 
 mod app_system;
 mod background;
+mod end_dialog;
 mod layout;
 mod menus;
 mod overview;
 mod painter;
 mod panel;
 mod scene;
+mod session;
 mod shell;
 mod status;
 mod switcher;
 mod targets;
+mod title_bars;
 mod window_layout;
 
 use std::{env, path::PathBuf, process::ExitCode};
@@ -29,6 +32,7 @@ Usage: rnome-shell [options] [-- program arguments...]
   --wallpaper FILE  Show a picture behind the windows
   --scale NUMBER    Draw everything larger, such as 1.25 or 2
   --nested          Run in a window even if no other desktop is found
+  --session         Take part in the session of the rnome-session program
   --help            Show this text
 
 The desktop runs in a window when another desktop is running, and on the whole screen otherwise.";
@@ -42,6 +46,7 @@ struct Options {
     /// A program to start with the desktop.
     program: Vec<String>,
     is_nested: bool,
+    is_in_session: bool,
     is_help: bool,
 }
 
@@ -52,6 +57,7 @@ fn parse_options(arguments: impl IntoIterator<Item = String>) -> Result<Options,
         match argument.as_str() {
             "--help" | "-h" => options.is_help = true,
             "--nested" => options.is_nested = true,
+            "--session" => options.is_in_session = true,
             "--wallpaper" => {
                 let file = arguments.next().ok_or("--wallpaper needs a file")?;
                 options.wallpaper = Some(file.into());
@@ -92,17 +98,14 @@ fn main() -> ExitCode {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
-    let shell = RnomeShell::new(options.wallpaper.as_deref());
+    let shell = RnomeShell::new(options.wallpaper.as_deref(), options.program, options.is_in_session);
     let display = if options.is_nested || is_inside_desktop() {
         let scale = options.scale.unwrap_or(1.0);
         Display::Window { scale }
     } else {
         Display::Screen { scale: options.scale }
     };
-    let result = Compositor::run(Box::new(shell), display, |compositor| {
-        compositor.launch(&options.program);
-    });
-    match result {
+    match Compositor::run(Box::new(shell), display) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!(%error, "The desktop stopped");
