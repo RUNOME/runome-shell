@@ -1,0 +1,4 @@
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.rnome-shell
+Interfaces=org.freedesktop.impl.portal.ScreenCast;
+UseIn=rnome

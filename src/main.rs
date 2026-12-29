@@ -19,6 +19,7 @@ mod prompt;
 mod scene;
 mod screenshot;
 mod session;
+mod sharing;
 mod shell;
 mod status;
 mod switcher;

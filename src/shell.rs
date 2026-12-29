@@ -41,6 +41,7 @@ use crate::{
     scene::Scene,
     screenshot::{self, Chooser, ChooserPicture, Saver},
     session::{Ending, SessionLink},
+    sharing::Sharing,
     status::Status,
     switcher::{Switcher, SwitcherItem},
     system_menu::{self, SystemContent, SystemMenu, power_items, slider_level},
@@ -91,6 +92,8 @@ pub struct RnomeShell {
     dialog_picture: EndDialogPicture,
     /// None when another program asks for passwords.
     permissions: Option<Permissions>,
+    /// None when its thread could not start.
+    sharing: Option<Sharing>,
     role: Role,
     /// None when its thread could not start, and the defaults apply.
     settings_link: Option<SettingsLink>,
@@ -205,6 +208,7 @@ impl RnomeShell {
             dialog: None,
             dialog_picture: EndDialogPicture::default(),
             permissions: None,
+            sharing: None,
             role,
             settings_link: None,
             picture_chooser: None,
@@ -517,8 +521,12 @@ impl RnomeShell {
     }
 
     fn paint_panel(&mut self, compositor: &Compositor, clock: &ZonedDateTime, scene: &mut Scene) {
-        let is_panel_target =
-            |target: &Target| matches!(target, Target::Activities | Target::Clock | Target::SystemMenu);
+        let is_panel_target = |target: &Target| {
+            matches!(
+                target,
+                Target::Activities | Target::Clock | Target::SystemMenu | Target::StopSharing
+            )
+        };
         let is_overview = self.overview.is_open();
         let content = PanelContent {
             look: self.painter.look,
@@ -534,6 +542,7 @@ impl RnomeShell {
                 .or(is_overview.then_some(Target::Activities)),
             is_transparent: is_overview,
             notice: self.notice(),
+            is_shared: self.sharing.as_ref().is_some_and(Sharing::is_active),
         };
         let mut front = Scene::default();
         let places = self.panel.paint(content, &mut self.painter, &mut front);
@@ -783,6 +792,16 @@ impl RnomeShell {
             Target::DoNotDisturb => self.toggle_do_not_disturb(),
             Target::DialogCancel => self.close_question(),
             Target::DialogConfirm => self.confirm_question(compositor),
+            Target::ShareChoice(number) => {
+                if let Some(sharing) = &mut self.sharing {
+                    sharing.choose(number);
+                }
+            }
+            Target::StopSharing => {
+                if let Some(sharing) = &mut self.sharing {
+                    sharing.stop_all(compositor);
+                }
+            }
             Target::Window(id) => self.show_window(compositor, id),
             Target::CloseWindow(id) => compositor.close_window(id),
             Target::Workspace(index) => {
@@ -900,14 +919,20 @@ impl RnomeShell {
         self.permissions.as_ref().is_some_and(Permissions::is_open)
     }
 
+    fn is_asking_to_share(&self) -> bool {
+        self.sharing.as_ref().is_some_and(Sharing::is_asking)
+    }
+
     /// Whether a dialog waits for an answer, which comes before everything else.
     fn has_dialog(&self) -> bool {
-        self.dialog.is_some() || self.is_asking_permission()
+        self.dialog.is_some() || self.is_asking_permission() || self.is_asking_to_share()
     }
 
     fn close_question(&mut self) {
         if let Some(permissions) = self.permissions.as_mut().filter(|permissions| permissions.is_open()) {
             permissions.cancel();
+        } else if let Some(sharing) = self.sharing.as_mut().filter(|sharing| sharing.is_asking()) {
+            sharing.cancel();
         } else {
             self.dialog = None;
         }
@@ -916,6 +941,8 @@ impl RnomeShell {
     fn confirm_question(&mut self, compositor: &mut Compositor) {
         if let Some(permissions) = self.permissions.as_mut().filter(|permissions| permissions.is_open()) {
             permissions.confirm();
+        } else if let Some(sharing) = self.sharing.as_mut().filter(|sharing| sharing.is_asking()) {
+            sharing.confirm(compositor);
         } else {
             self.leave(compositor);
         }
@@ -924,6 +951,7 @@ impl RnomeShell {
     /// Shows the next question for a password once nothing else is open.
     fn follow_permissions(&mut self) {
         let is_busy = self.dialog.is_some()
+            || self.is_asking_to_share()
             || self.picture_chooser.is_some()
             || self.switcher.is_open()
             || self.lock_screen.is_some();
@@ -931,6 +959,22 @@ impl RnomeShell {
             return;
         };
         if permissions.follow(!is_busy) {
+            self.menu = None;
+            self.overview.hide();
+        }
+    }
+
+    /// Follows the programs that see the screen, and shows the next question of one once nothing else is open.
+    fn follow_sharing(&mut self, compositor: &mut Compositor) {
+        let is_busy = self.dialog.is_some()
+            || self.is_asking_permission()
+            || self.picture_chooser.is_some()
+            || self.switcher.is_open()
+            || self.lock_screen.is_some();
+        let Some(sharing) = &mut self.sharing else {
+            return;
+        };
+        if sharing.follow(compositor, &self.apps, !is_busy) {
             self.menu = None;
             self.overview.hide();
         }
@@ -1060,6 +1104,11 @@ impl Shell for RnomeShell {
             Ok(notices) => self.notices = Some(notices),
             Err(error) => error!(%error, "Could not show notifications"),
         }
+        let waker = compositor.waker();
+        match Sharing::start(Arc::new(move || waker.wake())) {
+            Ok(sharing) => self.sharing = Some(sharing),
+            Err(error) => error!(%error, "Could not let programs ask to see the screen"),
+        }
         compositor.launch(&self.program);
     }
 
@@ -1085,6 +1134,7 @@ impl Shell for RnomeShell {
         self.follow_pictures(compositor, now);
         self.follow_notifications(compositor, now);
         self.follow_permissions();
+        self.follow_sharing(compositor);
         compositor.redraw_after(self.next_paint(compositor, &clock));
         if self.lock_screen.is_some() {
             if !was_locked {
@@ -1112,6 +1162,10 @@ impl Shell for RnomeShell {
             let shade = self.background.shade(&self.painter);
             let state = (self.hovered, compositor.is_caps_lock_on());
             permissions.paint(screen, state, &shade, &mut self.painter, &mut scene);
+        }
+        if let Some(sharing) = &mut self.sharing {
+            let shade = self.background.shade(&self.painter);
+            sharing.paint(screen, self.hovered, &shade, &mut self.painter, &mut scene);
         }
         self.switcher.paint(screen, &mut self.painter, &mut scene);
         if self.overview.is_open() || !compositor.has_fullscreen_window() {
@@ -1257,7 +1311,12 @@ impl Shell for RnomeShell {
             return false;
         }
         self.scroll_rest += notches;
-        if self.scroll_rest.abs() >= 1.0 && self.overview.is_open() && !self.overview.is_searching() {
+        if self.scroll_rest.abs() >= 1.0 && self.is_asking_to_share() {
+            if let Some(sharing) = &mut self.sharing {
+                sharing.scroll(self.scroll_rest > 0.0);
+            }
+            self.scroll_rest = 0.0;
+        } else if self.scroll_rest.abs() >= 1.0 && self.overview.is_open() && !self.overview.is_searching() {
             self.step_view(compositor, self.scroll_rest > 0.0);
             self.scroll_rest = 0.0;
         } else if self.scroll_rest.abs() >= 1.0 && self.menu == Some(Menu::Calendar) {
@@ -1287,8 +1346,10 @@ impl Shell for RnomeShell {
                 Keysym::Escape => self.close_question(),
                 Keysym::Return | Keysym::KP_Enter => self.confirm_question(compositor),
                 _ => {
-                    if let Some(permissions) = &mut self.permissions {
+                    if let Some(permissions) = self.permissions.as_mut().filter(|permissions| permissions.is_open()) {
                         permissions.key(press);
+                    } else if let Some(sharing) = &mut self.sharing {
+                        sharing.key(press);
                     }
                 }
             }

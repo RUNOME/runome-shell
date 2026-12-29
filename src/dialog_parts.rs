@@ -33,11 +33,25 @@ fn buttons(size: Size) -> [(Rect, Target); 2] {
     ]
 }
 
+/// The button that a dialog is about.
+#[derive(Clone, Copy, Debug)]
+pub struct Confirm<'a> {
+    pub name: &'a str,
+    /// Whether it does something yet.
+    pub is_ready: bool,
+}
+
+impl<'a> Confirm<'a> {
+    pub fn ready(name: &'a str) -> Self {
+        Self { name, is_ready: true }
+    }
+}
+
 /// Starts a dialog with its title and both buttons.
 pub fn draw_frame(
     size: Size,
     title: &str,
-    confirm_name: &str,
+    confirm: Confirm<'_>,
     hovered: Option<Target>,
     painter: &mut Painter,
 ) -> Canvas {
@@ -50,8 +64,10 @@ pub fn draw_frame(
     painter.text.draw(&mut canvas, title, title_rect, title_style);
     for (rect, target) in buttons(size) {
         let is_confirm = target == Target::DialogConfirm;
-        let label = if is_confirm { confirm_name } else { "Cancel" };
-        draw_button(&mut canvas, painter, rect, label, is_confirm, hovered == Some(target));
+        let label = if is_confirm { confirm.name } else { "Cancel" };
+        let is_main = is_confirm && confirm.is_ready;
+        let is_hovered = hovered == Some(target) && (is_main || !is_confirm);
+        draw_button(&mut canvas, painter, rect, label, is_main, is_hovered);
     }
     canvas
 }
@@ -69,10 +85,15 @@ fn draw_button(canvas: &mut Canvas, painter: &mut Painter, rect: Rect, label: &s
     painter.text.draw(canvas, label, rect, style);
 }
 
+/// Returns where a dialog goes on the screen.
+pub fn place_on(screen: Size, size: Size) -> Rect {
+    let center = Point::new((screen.width / 2.0).round(), (screen.height / 2.0).round());
+    Rect::centered_at(center, size)
+}
+
 /// Puts a dialog in the middle of the darkened screen.
 pub fn place(dialog: &Texture, size: Size, screen: Size, shade: &Texture, scene: &mut Scene) {
-    let center = Point::new((screen.width / 2.0).round(), (screen.height / 2.0).round());
-    let rect = Rect::centered_at(center, size);
+    let rect = place_on(screen, size);
     scene.picture(dialog, rect, 1.0);
     for (button, target) in buttons(size) {
         scene.target(button.translated(rect.x, rect.y), target);

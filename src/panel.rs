@@ -21,6 +21,8 @@ const DOT_SPACING: f32 = 6.0;
 const PILL_WIDTH: f32 = 36.0;
 const SYMBOL_SIZE: f32 = 16.0;
 const SYMBOL_SPACING: f32 = 8.0;
+/// Free space between the sign that the screen is shared and the symbols.
+const SIGN_SPACING: f32 = 6.0;
 const IDLE_DOT_OPACITY: f32 = 0.5;
 
 /// What the clock says about messages.
@@ -49,6 +51,8 @@ pub struct PanelContent {
     pub open: Option<Target>,
     pub is_transparent: bool,
     pub notice: Notice,
+    /// Whether another program sees the screen.
+    pub is_shared: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +60,8 @@ pub struct PanelLayout {
     pub activities: Rect,
     pub clock: Rect,
     pub system: Rect,
+    /// The sign that the screen is shared.
+    pub sharing: Option<Rect>,
 }
 
 #[derive(Default)]
@@ -74,10 +80,14 @@ fn layout(content: &PanelContent, painter: &mut Painter) -> PanelLayout {
     let system = symbol_count * SYMBOL_SIZE + (symbol_count - 1.0) * SYMBOL_SPACING;
     let button = |x: f32, inner: f32| Rect::new(x, 0.0, inner + BUTTON_PADDING * 2.0, PANEL_HEIGHT);
     let system_width = system + BUTTON_PADDING * 2.0;
+    let system = button(content.width - EDGE_MARGIN - system_width, system);
+    let sign_width = SYMBOL_SIZE + BUTTON_PADDING * 2.0;
+    let sharing = button(system.x - SIGN_SPACING - sign_width, SYMBOL_SIZE);
     PanelLayout {
         activities: button(EDGE_MARGIN, dots),
         clock: button((content.width - clock) / 2.0 - BUTTON_PADDING, clock),
-        system: button(content.width - EDGE_MARGIN - system_width, system),
+        system,
+        sharing: content.is_shared.then_some(sharing),
     }
 }
 
@@ -107,6 +117,9 @@ fn draw(content: &PanelContent, places: &PanelLayout, painter: &mut Painter) -> 
         let shape = Rect::new(rect.x, BUTTON_MARGIN, rect.width, rect.height - BUTTON_MARGIN * 2.0);
         canvas.fill_rounded(shape, shape.height / 2.0, color);
     }
+    if let Some(sign) = places.sharing {
+        draw_sharing_sign(&mut canvas, sign, content.hovered == Some(Target::StopSharing), painter);
+    }
     draw_dots(&mut canvas, content, places.activities, palette.accent);
     painter.text.draw(
         &mut canvas,
@@ -122,6 +135,20 @@ fn draw(content: &PanelContent, places: &PanelLayout, painter: &mut Painter) -> 
         x += SYMBOL_SIZE + SYMBOL_SPACING;
     }
     Texture::new(&canvas)
+}
+
+/// Draws the sign that another program sees the screen, which has to stand out.
+fn draw_sharing_sign(canvas: &mut Canvas, rect: Rect, is_hovered: bool, painter: &mut Painter) {
+    let palette = painter.dark_palette();
+    let shape = Rect::new(rect.x, BUTTON_MARGIN, rect.width, rect.height - BUTTON_MARGIN * 2.0);
+    let color = if is_hovered {
+        palette.accent_hover
+    } else {
+        palette.accent
+    };
+    canvas.fill_rounded(shape, shape.height / 2.0, color);
+    let symbol = Rect::centered_at(rect.center(), Size::new(SYMBOL_SIZE, SYMBOL_SIZE));
+    painter.symbol(canvas, "screen-shared-symbolic", symbol, palette.accent_text);
 }
 
 /// Draws a sign in the free space right of the time.
@@ -164,6 +191,9 @@ impl Panel {
         scene.target(places.activities, Target::Activities);
         scene.target(places.clock, Target::Clock);
         scene.target(places.system, Target::SystemMenu);
+        if let Some(sign) = places.sharing {
+            scene.target(sign, Target::StopSharing);
+        }
         scene.target(whole, Target::Surface);
         places
     }

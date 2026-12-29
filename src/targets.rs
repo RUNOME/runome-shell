@@ -64,6 +64,10 @@ pub enum Target {
     DoNotDisturb,
     DialogCancel,
     DialogConfirm,
+    /// A screen or window that can be shared, counted from the first one.
+    ShareChoice(usize),
+    /// The sign on the panel that the screen is shared, which ends that.
+    StopSharing,
     Search,
     Window(WindowId),
     CloseWindow(WindowId),

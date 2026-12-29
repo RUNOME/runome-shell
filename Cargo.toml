@@ -11,6 +11,7 @@ default-run = "rnome-shell"
 futures = "0.3"
 jiff = "1.1.1"
 nix = { version = "0.31", features = ["user"] }
+pipewire = "0.10.1"
 pam-client2 = { version = "0.5.6", default-features = false }
 rdm = { path = "../rdm", default-features = false }
 rlibadwaita = { path = "../rlibadwaita" }
@@ -18,6 +19,7 @@ rmutter = { path = "../rmutter" }
 rnome-settings-daemon = { path = "../rnome-settings-daemon", features = ["client"] }
 rtk = { path = "../rtk" }
 rustix = { version = "1", features = ["process"] }
+serde = { version = "1", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
 zbus = "6"

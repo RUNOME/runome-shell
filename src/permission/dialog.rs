@@ -11,7 +11,7 @@ use super::{
     helper::{Helper, HelperMessage, HelperPlaces},
 };
 use crate::{
-    dialog_parts::{self, PADDING, TITLE_HEIGHT, draw_frame},
+    dialog_parts::{self, Confirm, PADDING, TITLE_HEIGHT, draw_frame},
     notifications,
     painter::{Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
     prompt::{Entered, FIELD_SIZE, draw_field},
@@ -215,7 +215,13 @@ impl PermissionDialog {
 pub fn draw(content: &Content, painter: &mut Painter) -> Texture {
     let palette = painter.palette();
     let title = "Password Required";
-    let mut canvas = draw_frame(SIZE, title, content.confirm_name, content.hovered, painter);
+    let mut canvas = draw_frame(
+        SIZE,
+        title,
+        Confirm::ready(content.confirm_name),
+        content.hovered,
+        painter,
+    );
     let width = SIZE.width - PADDING * 2.0;
     let normal = TextStyle::new(TEXT_SIZE, palette.text).align(Align::Center);
     let message_rect = Rect::new(PADDING, PADDING + TITLE_HEIGHT + LINE_SPACING, width, MESSAGE_HEIGHT);

@@ -4,7 +4,7 @@ use rmutter::Texture;
 use rtk::{Align, Rect, Size, TextStyle};
 
 use crate::{
-    dialog_parts::{self, PADDING, TITLE_HEIGHT, draw_frame, hovered_button},
+    dialog_parts::{self, Confirm, PADDING, TITLE_HEIGHT, draw_frame, hovered_button},
     painter::{Cached, Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
     scene::Scene,
     session::{Ending, Refusal},
@@ -95,7 +95,7 @@ fn draw(content: &Content, painter: &mut Painter) -> Texture {
     let mut canvas = draw_frame(
         SIZE,
         dialog.ending.name(),
-        &dialog.confirm_name(),
+        Confirm::ready(&dialog.confirm_name()),
         content.hovered,
         painter,
     );
