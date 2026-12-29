@@ -7,7 +7,7 @@ use std::{
 
 use jiff::{ToSpan, ZonedDateTime, civil::Date};
 use rmutter::{
-    Actor, Compositor, Insets, KeyPress, Keysym, MouseButton, Shell, ShellAction, Texture, TitleBar, WindowId,
+    Actor, Compositor, Insets, KeyPress, Keysym, MediaKey, MouseButton, Shell, ShellAction, Texture, TitleBar, WindowId,
 };
 use rtk::{Point, Rect, Size};
 use tracing::{debug, error, warn};
@@ -15,11 +15,13 @@ use tracing::{debug, error, warn};
 use crate::{
     app_system::AppSystem,
     background::Background,
+    devices::{Devices, players::PlayerCommand},
     end_dialog::{EndDialog, EndDialogPicture},
     layout::{PANEL_HEIGHT, stage},
+    level_popup::{LevelContent, LevelPopup},
     lock_screen::{LockScreen, Surroundings},
     login::{LoginEvent, LoginWatch},
-    menus::{CalendarContent, Menu, Menus, SystemContent, message_area, power_items},
+    menus::{CalendarContent, Menu, Menus, message_area},
     notifications::{self, Cards, CloseReason, DEFAULT_ACTION, ListView, NotificationEvent, NotificationServer, Tray},
     overview::{Overview, OverviewContext},
     painter::{Cached, Look, Painter},
@@ -28,7 +30,8 @@ use crate::{
     session::{Ending, SessionLink},
     status::Status,
     switcher::{Switcher, SwitcherItem},
-    targets::{Target, Targets},
+    system_menu::{self, SystemContent, SystemMenu, power_items, slider_level},
+    targets::{SliderKind, Target, Targets},
     title_bars::TitleBars,
     unlock::Unlocker,
 };
@@ -37,6 +40,8 @@ use crate::{
 const LOCK_AFTER: Duration = Duration::from_secs(5 * SECONDS_PER_MINUTE);
 /// How often the battery and network are read.
 const STATUS_INTERVAL: Duration = Duration::from_secs(10);
+/// How much one press of a key changes the volume or brightness.
+const LEVEL_STEP: f32 = 0.05;
 const SECONDS_PER_MINUTE: u64 = 60;
 
 /// What this shell is in charge of.
@@ -54,6 +59,10 @@ pub struct RnomeShell {
     background: Background,
     panel: Panel,
     menus: Menus,
+    system_menu: SystemMenu,
+    /// None when the threads for the devices could not start.
+    devices: Option<Devices>,
+    level_popup: LevelPopup,
     overview: Overview,
     switcher: Switcher,
     snap_preview: Cached<(Look, Size)>,
@@ -100,6 +109,9 @@ impl RnomeShell {
             background: Background::new(wallpaper),
             panel: Panel::default(),
             menus: Menus::default(),
+            system_menu: SystemMenu::default(),
+            devices: None,
+            level_popup: LevelPopup::new(),
             overview: Overview::new(),
             switcher: Switcher::default(),
             snap_preview: Cached::default(),
@@ -129,7 +141,147 @@ impl RnomeShell {
         }
     }
 
+    /// Lists the symbols that say how the computer is.
+    fn panel_symbols(&self) -> Vec<String> {
+        let mut symbols = vec![self.status.network.symbol().to_owned()];
+        if let Some(devices) = &self.devices {
+            if !devices.bluetooth.state().connected.is_empty() {
+                symbols.push("bluetooth-active-symbolic".to_owned());
+            }
+            let speaker = devices.sound.state().speaker;
+            symbols.extend(speaker.map(|speaker| speaker.symbol().to_owned()));
+        }
+        symbols.extend(self.status.battery.map(|battery| battery.symbol()));
+        symbols.push("system-shutdown-symbolic".to_owned());
+        symbols
+    }
+
+    fn system_content(&self) -> SystemContent {
+        let power_items = if self.is_power_open {
+            power_items(self.session.is_some())
+        } else {
+            &[]
+        };
+        SystemContent {
+            look: self.painter.look,
+            battery: self.status.battery,
+            hovered: self.hovered.filter(|target| target.is_in_menu()),
+            power_items,
+            can_lock: self.unlocker.is_some(),
+            sliders: self.devices.as_ref().map(system_menu::sliders).unwrap_or_default(),
+            tiles: system_menu::tiles(self.devices.as_ref(), self.painter.look.scheme),
+        }
+    }
+
+    /// Moves a slider to the pointer.
+    fn drag_slider(&mut self, slider: SliderKind, position: Point) {
+        let Some((track, devices)) = self.targets.area(Target::Slider(slider)).zip(self.devices.as_mut()) else {
+            return;
+        };
+        let level = slider_level(track, position.x);
+        match slider {
+            SliderKind::Volume => devices.sound.set_volume(level),
+            SliderKind::Brightness => devices.brightness.set(level),
+        }
+    }
+
+    fn change_volume(&mut self, change: f32) {
+        if let Some(devices) = &mut self.devices
+            && let Some(speaker) = devices.sound.state().speaker
+        {
+            devices.sound.set_volume(speaker.volume + change);
+        }
+    }
+
+    fn change_brightness(&mut self, change: f32) {
+        if let Some(devices) = &mut self.devices {
+            devices.brightness.read();
+            if let Some(level) = devices.brightness.level() {
+                devices.brightness.set(level + change);
+            }
+        }
+    }
+
+    /// Returns what a popup shows after a key, or nothing when the computer lacks the device.
+    fn level_after(&self, key: MediaKey) -> Option<LevelContent> {
+        let devices = self.devices.as_ref()?;
+        match key {
+            MediaKey::VolumeUp | MediaKey::VolumeDown | MediaKey::Mute => {
+                devices.sound.state().speaker.map(|speaker| LevelContent {
+                    symbol: speaker.symbol(),
+                    level: Some(if speaker.is_muted { 0.0 } else { speaker.volume }),
+                })
+            }
+            MediaKey::MicrophoneMute => devices.sound.state().microphone.map(|microphone| LevelContent {
+                symbol: if microphone.is_muted {
+                    "microphone-disabled-symbolic"
+                } else {
+                    "microphone-sensitivity-high-symbolic"
+                },
+                level: None,
+            }),
+            MediaKey::BrightnessUp | MediaKey::BrightnessDown => devices.brightness.level().map(|level| LevelContent {
+                symbol: "display-brightness-symbolic",
+                level: Some(level),
+            }),
+            MediaKey::PlayPause | MediaKey::NextTrack | MediaKey::PreviousTrack | MediaKey::Stop => None,
+        }
+    }
+
+    fn send_to_player(&self, command: PlayerCommand) {
+        if let Some(devices) = &self.devices {
+            devices.players.send(command);
+        }
+    }
+
+    fn media_key(&mut self, key: MediaKey) {
+        match key {
+            MediaKey::VolumeUp => self.change_volume(LEVEL_STEP),
+            MediaKey::VolumeDown => self.change_volume(-LEVEL_STEP),
+            MediaKey::Mute => {
+                if let Some(devices) = &mut self.devices {
+                    devices.sound.toggle_speaker();
+                }
+            }
+            MediaKey::MicrophoneMute => {
+                if let Some(devices) = &mut self.devices {
+                    devices.sound.toggle_microphone();
+                }
+            }
+            MediaKey::BrightnessUp => self.change_brightness(LEVEL_STEP),
+            MediaKey::BrightnessDown => self.change_brightness(-LEVEL_STEP),
+            MediaKey::PlayPause => self.send_to_player(PlayerCommand::PlayPause),
+            MediaKey::NextTrack => self.send_to_player(PlayerCommand::Next),
+            MediaKey::PreviousTrack => self.send_to_player(PlayerCommand::Previous),
+            MediaKey::Stop => self.send_to_player(PlayerCommand::Stop),
+        }
+        if let Some(level) = self.level_after(key) {
+            self.level_popup.show(level, Instant::now());
+        }
+    }
+
+    /// Reacts to a click on a tile for a device.
+    fn toggle_device(&mut self, target: Target) {
+        let Some(devices) = &mut self.devices else {
+            return;
+        };
+        match target {
+            Target::MuteSpeaker => devices.sound.toggle_speaker(),
+            Target::Wireless => devices.network.request(!devices.network.state().is_on),
+            Target::Bluetooth => devices.bluetooth.request(!devices.bluetooth.state().is_on),
+            Target::PowerMode => {
+                if let Some(mode) = devices.power_mode.state().next() {
+                    devices.power_mode.request(mode);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn refresh_status(&mut self, now: Instant) {
+        if let Some(devices) = &mut self.devices {
+            devices.refresh();
+        }
         if now.saturating_duration_since(self.status_read) >= STATUS_INTERVAL {
             self.status = Status::read();
             self.status_read = now;
@@ -144,7 +296,7 @@ impl RnomeShell {
             look: self.painter.look,
             width: self.screen.width,
             clock: clock_text(clock),
-            status: self.status,
+            symbols: self.panel_symbols(),
             workspace_count: compositor.workspaces().count(),
             active_workspace: compositor.workspaces().active(),
             hovered: self.hovered.filter(is_panel_target),
@@ -181,24 +333,9 @@ impl RnomeShell {
                     .paint_calendar(content, places.clock, width, &mut self.painter, scene);
             }
             Some(Menu::System) => {
-                let content = SystemContent {
-                    look,
-                    status: self.status,
-                    hovered: hovered.filter(|target| {
-                        matches!(
-                            target,
-                            Target::PowerButton | Target::LockButton | Target::Suspend | Target::Leave(_)
-                        )
-                    }),
-                    can_lock: self.unlocker.is_some(),
-                    power_items: if self.is_power_open {
-                        power_items(self.session.is_some())
-                    } else {
-                        &[]
-                    },
-                };
-                self.menus
-                    .paint_system(content, places.system, width, &mut self.painter, scene);
+                let content = self.system_content();
+                self.system_menu
+                    .paint(content, places.system, width, &mut self.painter, scene);
             }
             None => {}
         }
@@ -350,6 +487,9 @@ impl RnomeShell {
 
     fn toggle_menu(&mut self, menu: Menu) {
         self.list_view.reset();
+        if let Some(devices) = &mut self.devices {
+            devices.brightness.read();
+        }
         self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
         self.month = ZonedDateTime::now().date();
         self.is_power_open = false;
@@ -400,6 +540,9 @@ impl RnomeShell {
             Target::PreviousMonth => self.month = self.month.first_of_month().saturating_sub(1.month()),
             Target::NextMonth => self.month = self.month.first_of_month().saturating_add(1.month()),
             Target::DarkStyle => self.painter.look.scheme = self.painter.look.scheme.toggled(),
+            Target::MuteSpeaker | Target::Wireless | Target::Bluetooth | Target::PowerMode => {
+                self.toggle_device(target)
+            }
             Target::PowerButton => self.is_power_open = !self.is_power_open,
             Target::LockButton => self.lock(compositor),
             Target::Suspend => {
@@ -430,7 +573,7 @@ impl RnomeShell {
             Target::ShowApps => self.overview.show(stage::APPS),
             Target::App(app) => self.launch(compositor, app),
             Target::GridPage(page) => self.overview.show_page(page),
-            Target::Surface | Target::Search => {}
+            Target::Surface | Target::Search | Target::Slider(_) => {}
         }
     }
 
@@ -484,6 +627,8 @@ impl RnomeShell {
 
     fn paint_lock_screen(&mut self, compositor: &Compositor, screen: Size, clock: &ZonedDateTime) -> Vec<Actor> {
         let mut scene = Scene::default();
+        self.level_popup
+            .paint(screen, self.painted_at, &mut self.painter, &mut scene);
         if let Some(lock_screen) = &mut self.lock_screen {
             let wallpaper = self.background.wallpaper(screen, false, &self.painter);
             let shade = self.background.shade(&self.painter);
@@ -505,7 +650,8 @@ impl RnomeShell {
         let until_lock = LOCK_AFTER.saturating_sub(compositor.idle_time());
         let may_lock = self.role.owns_screen && self.lock_screen.is_none() && !until_lock.is_zero();
         let until_banner_ends = self.tray.until_change(self.painted_at);
-        [may_lock.then_some(until_lock), until_banner_ends]
+        let until_popup_ends = self.level_popup.until_change(self.painted_at);
+        [may_lock.then_some(until_lock), until_banner_ends, until_popup_ends]
             .into_iter()
             .flatten()
             .fold(until_next_minute(clock), Duration::min)
@@ -629,6 +775,10 @@ impl Shell for RnomeShell {
                 Err(error) => error!(%error, "Could not talk to the session"),
             }
         }
+        match Devices::start(&compositor.waker()) {
+            Ok(devices) => self.devices = Some(devices),
+            Err(error) => error!(%error, "Could not follow the devices"),
+        }
         match NotificationServer::start(compositor.waker()) {
             Ok(notices) => self.notices = Some(notices),
             Err(error) => error!(%error, "Could not show notifications"),
@@ -666,6 +816,7 @@ impl Shell for RnomeShell {
             dialog.refused(refusal);
         }
         let mut scene = Scene::default();
+        self.level_popup.paint(screen, now, &mut self.painter, &mut scene);
         if let Some(dialog) = &self.dialog {
             let shade = self.background.shade(&self.painter);
             self.dialog_picture
@@ -700,7 +851,9 @@ impl Shell for RnomeShell {
 
     fn is_animating(&self) -> bool {
         // The time now would miss the last step of an animation that ended after the frame was painted.
-        self.overview.is_animating(self.painted_at) || self.tray.is_animating(self.painted_at)
+        self.overview.is_animating(self.painted_at)
+            || self.tray.is_animating(self.painted_at)
+            || self.level_popup.is_animating(self.painted_at)
     }
 
     fn has_keyboard(&self) -> bool {
@@ -709,6 +862,10 @@ impl Shell for RnomeShell {
 
     fn pointer_moved(&mut self, _compositor: &mut Compositor, position: Point) -> bool {
         if self.lock_screen.is_some() {
+            return true;
+        }
+        if let Some(Target::Slider(slider)) = self.pressed {
+            self.drag_slider(slider, position);
             return true;
         }
         self.hovered = self.targets.at(position);
@@ -731,6 +888,9 @@ impl Shell for RnomeShell {
                 self.menu = None;
                 self.pressed = None;
             }
+            if let Some(Target::Slider(slider)) = self.pressed {
+                self.drag_slider(slider, position);
+            }
             return is_ours;
         }
         if let Some(target) = self.pressed.take()
@@ -746,7 +906,12 @@ impl Shell for RnomeShell {
         is_ours
     }
 
-    fn scrolled(&mut self, compositor: &mut Compositor, _position: Point, notches: f64) -> bool {
+    fn scrolled(&mut self, compositor: &mut Compositor, position: Point, notches: f64) -> bool {
+        let target = self.targets.at(position);
+        if matches!(target, Some(Target::SystemMenu | Target::Slider(SliderKind::Volume))) {
+            self.change_volume(-notches as f32 * LEVEL_STEP);
+            return true;
+        }
         if !self.has_keyboard() {
             return false;
         }
@@ -791,11 +956,17 @@ impl Shell for RnomeShell {
 
     fn action(&mut self, compositor: &mut Compositor, action: ShellAction) {
         // A question comes before everything except the end of what already runs.
-        if self.dialog.is_some() && !matches!(action, ShellAction::WorkspaceChanged | ShellAction::FinishSwitch) {
+        if self.dialog.is_some()
+            && !matches!(
+                action,
+                ShellAction::WorkspaceChanged | ShellAction::FinishSwitch | ShellAction::Media(_)
+            )
+        {
             return;
         }
         match action {
             ShellAction::ToggleOverview => self.toggle_overview(stage::WINDOWS),
+            ShellAction::Media(key) => self.media_key(key),
             ShellAction::Lock => self.lock(compositor),
             ShellAction::ToggleAppGrid => self.toggle_overview(stage::APPS),
             ShellAction::SwitchWindows { is_backward } if self.switcher.is_open() => self.switcher.step(is_backward),

@@ -2,8 +2,10 @@
 
 mod app_system;
 mod background;
+mod devices;
 mod end_dialog;
 mod layout;
+mod level_popup;
 mod lock_screen;
 mod login;
 mod menus;
@@ -16,6 +18,7 @@ mod session;
 mod shell;
 mod status;
 mod switcher;
+mod system_menu;
 mod targets;
 mod title_bars;
 mod unlock;

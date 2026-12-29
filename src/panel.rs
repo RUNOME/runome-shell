@@ -8,7 +8,6 @@ use crate::{
     layout::PANEL_HEIGHT,
     painter::{Cached, Look, Painter, TEXT_SIZE},
     scene::Scene,
-    status::Status,
     targets::Target,
 };
 
@@ -41,7 +40,8 @@ pub struct PanelContent {
     pub look: Look,
     pub width: f32,
     pub clock: String,
-    pub status: Status,
+    /// The state of the computer, from left to right.
+    pub symbols: Vec<String>,
     pub workspace_count: usize,
     pub active_workspace: usize,
     pub hovered: Option<Target>,
@@ -67,17 +67,10 @@ pub fn clock_text(now: &ZonedDateTime) -> String {
     now.strftime("%b %-d  %-I:%M %p").to_string()
 }
 
-fn symbols(status: &Status) -> Vec<String> {
-    let mut names = vec![status.network.symbol().to_owned()];
-    names.extend(status.battery.map(|battery| battery.symbol()));
-    names.push("system-shutdown-symbolic".to_owned());
-    names
-}
-
 fn layout(content: &PanelContent, painter: &mut Painter) -> PanelLayout {
     let dots = content.workspace_count.saturating_sub(1) as f32 * (DOT_SIZE + DOT_SPACING) + PILL_WIDTH;
     let clock = painter.text.measure(&content.clock, clock_style()).width + NOTICE_ROOM * 2.0;
-    let symbol_count = symbols(&content.status).len() as f32;
+    let symbol_count = content.symbols.len() as f32;
     let system = symbol_count * SYMBOL_SIZE + (symbol_count - 1.0) * SYMBOL_SPACING;
     let button = |x: f32, inner: f32| Rect::new(x, 0.0, inner + BUTTON_PADDING * 2.0, PANEL_HEIGHT);
     let system_width = system + BUTTON_PADDING * 2.0;
@@ -123,9 +116,9 @@ fn draw(content: &PanelContent, places: &PanelLayout, painter: &mut Painter) -> 
     );
     draw_notice(&mut canvas, content.notice, places.clock, painter);
     let mut x = places.system.x + BUTTON_PADDING;
-    for name in symbols(&content.status) {
+    for name in &content.symbols {
         let rect = Rect::new(x, (PANEL_HEIGHT - SYMBOL_SIZE) / 2.0, SYMBOL_SIZE, SYMBOL_SIZE);
-        painter.symbol(&mut canvas, &name, rect, palette.text);
+        painter.symbol(&mut canvas, name, rect, palette.text);
         x += SYMBOL_SIZE + SYMBOL_SPACING;
     }
     Texture::new(&canvas)

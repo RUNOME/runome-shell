@@ -1,7 +1,6 @@
-//! The calendar and the system menu below the panel.
+//! The calendar and the messages below the panel.
 
 use jiff::{ToSpan, civil::Date};
-use rlibadwaita::ColorScheme;
 use rmutter::Texture;
 use rtk::{Align, Canvas, Point, Rect, Size, TextStyle, Weight};
 
@@ -9,8 +8,6 @@ use crate::{
     painter::{Cached, Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
     panel::menu_rect,
     scene::Scene,
-    session::Ending,
-    status::Status,
     targets::Target,
 };
 
@@ -31,8 +28,6 @@ const LIST_WIDTH: f32 = 380.0;
 const SWITCH_SIZE: Size = Size::new(44.0, 24.0);
 const CLEAR_WIDTH: f32 = 80.0;
 const WEEKDAYS: [&str; 7] = ["S", "M", "T", "W", "T", "F", "S"];
-const TILE_HEIGHT: f32 = 48.0;
-const SYSTEM_WIDTH: f32 = 320.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
@@ -60,38 +55,6 @@ pub struct CalendarContent {
     pub is_do_not_disturb: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SystemContent {
-    pub look: Look,
-    pub status: Status,
-    pub hovered: Option<Target>,
-    /// The ways to leave, which are empty until the user asks for them.
-    pub power_items: &'static [Target],
-    pub can_lock: bool,
-}
-
-/// Returns the ways to leave that work here.
-pub fn power_items(has_session: bool) -> &'static [Target] {
-    if has_session {
-        &[
-            Target::Suspend,
-            Target::Leave(Ending::Restart),
-            Target::Leave(Ending::PowerOff),
-            Target::Leave(Ending::LogOut),
-        ]
-    } else {
-        &[Target::Leave(Ending::LogOut)]
-    }
-}
-
-fn power_item_name(item: Target) -> String {
-    match item {
-        // The dots say that a question follows.
-        Target::Leave(ending) => format!("{}…", ending.name()),
-        _ => "Suspend".to_owned(),
-    }
-}
-
 /// Returns where the messages go inside of the open calendar menu.
 pub fn message_area(button: Rect, screen_width: f32) -> Rect {
     let places = calendar_layout();
@@ -102,15 +65,6 @@ pub fn message_area(button: Rect, screen_width: f32) -> Rect {
 #[derive(Default)]
 pub struct Menus {
     calendar: Cached<CalendarContent>,
-    system: Cached<SystemContent>,
-}
-
-/// The picture on a tile.
-#[derive(Clone, Copy)]
-enum TileSymbol {
-    Named(&'static str),
-    /// A circle that is filled on one side, for light and dark.
-    HalfCircle,
 }
 
 /// Returns the Sunday on or before the first day of a month.
@@ -119,7 +73,7 @@ fn first_shown_day(month: Date) -> Date {
     first.saturating_sub(i64::from(first.weekday().to_sunday_zero_offset()).days())
 }
 
-fn round_button(canvas: &mut Canvas, painter: &mut Painter, symbol: &str, rect: Rect, is_hovered: bool) {
+pub fn round_button(canvas: &mut Canvas, painter: &mut Painter, symbol: &str, rect: Rect, is_hovered: bool) {
     let palette = painter.palette();
     let background = if is_hovered {
         palette.control_hover
@@ -270,155 +224,6 @@ fn draw_message_area(canvas: &mut Canvas, content: &CalendarContent, places: &Ca
     }
 }
 
-struct SystemLayout {
-    size: Size,
-    battery: Rect,
-    power: Rect,
-    lock: Rect,
-    /// The area behind the ways to leave.
-    power_list: Rect,
-    dark_style: Rect,
-    network: Rect,
-}
-
-fn system_layout(power_item_count: usize) -> SystemLayout {
-    const TILE_SPACING: f32 = 12.0;
-    let width = SYSTEM_WIDTH - PADDING * 2.0;
-    let tile_width = (width - TILE_SPACING) / 2.0;
-    let list_y = PADDING + BUTTON_SIZE + PADDING;
-    let list_height = power_item_count as f32 * ROW_HEIGHT;
-    let tile_y = if power_item_count == 0 {
-        list_y
-    } else {
-        list_y + list_height + PADDING
-    };
-    SystemLayout {
-        size: Size::new(SYSTEM_WIDTH, tile_y + TILE_HEIGHT + PADDING),
-        battery: Rect::new(PADDING, PADDING, width / 2.0, BUTTON_SIZE),
-        power_list: Rect::new(PADDING, list_y, width, list_height),
-        lock: Rect::new(
-            PADDING + width - BUTTON_SIZE * 2.0 - TILE_SPACING,
-            PADDING,
-            BUTTON_SIZE,
-            BUTTON_SIZE,
-        ),
-        power: Rect::new(PADDING + width - BUTTON_SIZE, PADDING, BUTTON_SIZE, BUTTON_SIZE),
-        network: Rect::new(PADDING, tile_y, tile_width, TILE_HEIGHT),
-        dark_style: Rect::new(PADDING + tile_width + TILE_SPACING, tile_y, tile_width, TILE_HEIGHT),
-    }
-}
-
-fn draw_tile(canvas: &mut Canvas, painter: &mut Painter, rect: Rect, symbol: TileSymbol, name: &str, is_on: bool) {
-    const SYMBOL_MARGIN: f32 = 16.0;
-    const NAME_MARGIN: f32 = 10.0;
-    let palette = painter.palette();
-    // A tile that is on swaps the colors of text and menu.
-    let (background, ink) = if is_on {
-        (palette.text, palette.popover)
-    } else {
-        (palette.control, palette.text)
-    };
-    canvas.fill_rounded(rect, rect.height / 2.0, background);
-    let symbol_y = rect.center().y - SYMBOL_SIZE / 2.0;
-    let symbol_rect = Rect::new(rect.x + SYMBOL_MARGIN, symbol_y, SYMBOL_SIZE, SYMBOL_SIZE);
-    match symbol {
-        TileSymbol::Named(name) => painter.symbol(canvas, name, symbol_rect, ink),
-        TileSymbol::HalfCircle => canvas.fill_half_circle(symbol_rect, ink),
-    }
-    let name_x = symbol_rect.right() + NAME_MARGIN;
-    let name_rect = Rect::new(name_x, rect.y, rect.right() - NAME_MARGIN - name_x, rect.height);
-    let style = TextStyle::new(TEXT_SIZE, ink).weight(Weight::Bold);
-    painter.text.draw(canvas, name, name_rect, style);
-}
-
-fn draw_system(content: &SystemContent, places: &SystemLayout, painter: &mut Painter) -> Texture {
-    let palette = painter.palette();
-    let mut canvas = painter.popover(places.size, RADIUS);
-    if let Some(battery) = content.status.battery {
-        let symbol_y = places.battery.center().y - SYMBOL_SIZE / 2.0;
-        let symbol = Rect::new(places.battery.x, symbol_y, SYMBOL_SIZE, SYMBOL_SIZE);
-        painter.symbol(&mut canvas, &battery.symbol(), symbol, palette.text);
-        let text = Rect::new(
-            symbol.right() + 8.0,
-            places.battery.y,
-            places.battery.width,
-            BUTTON_SIZE,
-        );
-        let style = TextStyle::new(TEXT_SIZE, palette.text);
-        painter
-            .text
-            .draw(&mut canvas, &format!("{}%", battery.percent), text, style);
-    }
-    let is_hovered = content.hovered == Some(Target::PowerButton) || !content.power_items.is_empty();
-    round_button(
-        &mut canvas,
-        painter,
-        "system-shutdown-symbolic",
-        places.power,
-        is_hovered,
-    );
-    if content.can_lock {
-        let is_hovered = content.hovered == Some(Target::LockButton);
-        round_button(
-            &mut canvas,
-            painter,
-            "system-lock-screen-symbolic",
-            places.lock,
-            is_hovered,
-        );
-    }
-    draw_power_list(&mut canvas, painter, content, places.power_list);
-    let is_online = content.status.network != crate::status::Network::Offline;
-    let network_name = match content.status.network {
-        crate::status::Network::Wired => "Wired",
-        crate::status::Network::Wireless => "Wi-Fi",
-        crate::status::Network::Offline => "Offline",
-    };
-    let network_symbol = TileSymbol::Named(content.status.network.symbol());
-    draw_tile(
-        &mut canvas,
-        painter,
-        places.network,
-        network_symbol,
-        network_name,
-        is_online,
-    );
-    let is_dark = content.look.scheme == ColorScheme::Dark;
-    let dark_symbol = TileSymbol::HalfCircle;
-    draw_tile(
-        &mut canvas,
-        painter,
-        places.dark_style,
-        dark_symbol,
-        "Dark Style",
-        is_dark,
-    );
-    Texture::new(&canvas)
-}
-
-/// Returns the place of one way to leave.
-fn power_row(list: Rect, index: usize) -> Rect {
-    Rect::new(list.x, list.y + index as f32 * ROW_HEIGHT, list.width, ROW_HEIGHT)
-}
-
-fn draw_power_list(canvas: &mut Canvas, painter: &mut Painter, content: &SystemContent, list: Rect) {
-    const LIST_RADIUS: f32 = 12.0;
-    if content.power_items.is_empty() {
-        return;
-    }
-    let palette = painter.palette();
-    canvas.fill_rounded(list, LIST_RADIUS, palette.control);
-    let style = TextStyle::new(TEXT_SIZE, palette.text);
-    for (index, item) in content.power_items.iter().enumerate() {
-        let row = power_row(list, index);
-        if content.hovered == Some(*item) {
-            canvas.fill_rounded(row, LIST_RADIUS, palette.control_hover);
-        }
-        let name_rect = Rect::new(row.x + PADDING, row.y, row.width - PADDING * 2.0, row.height);
-        painter.text.draw(canvas, &power_item_name(*item), name_rect, style);
-    }
-}
-
 impl Menus {
     pub fn paint_calendar(
         &mut self,
@@ -440,33 +245,6 @@ impl Menus {
         scene.picture(&texture, rect, 1.0);
         scene.target(places.previous.translated(rect.x, rect.y), Target::PreviousMonth);
         scene.target(places.next.translated(rect.x, rect.y), Target::NextMonth);
-        scene.target(rect, Target::Surface);
-    }
-
-    pub fn paint_system(
-        &mut self,
-        content: SystemContent,
-        button: Rect,
-        screen_width: f32,
-        painter: &mut Painter,
-        scene: &mut Scene,
-    ) {
-        let places = system_layout(content.power_items.len());
-        let (power_items, can_lock) = (content.power_items, content.can_lock);
-        let rect = menu_rect(button, places.size, screen_width);
-        let texture = self
-            .system
-            .get(content, |content| draw_system(content, &places, painter));
-        scene.picture(&texture, rect, 1.0);
-        scene.target(places.power.translated(rect.x, rect.y), Target::PowerButton);
-        if can_lock {
-            scene.target(places.lock.translated(rect.x, rect.y), Target::LockButton);
-        }
-        for (index, item) in power_items.iter().enumerate() {
-            let row = power_row(places.power_list, index);
-            scene.target(row.translated(rect.x, rect.y), *item);
-        }
-        scene.target(places.dark_style.translated(rect.x, rect.y), Target::DarkStyle);
         scene.target(rect, Target::Surface);
     }
 }

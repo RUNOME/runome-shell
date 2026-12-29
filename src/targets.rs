@@ -6,6 +6,12 @@ use rtk::{Point, Rect};
 use crate::session::Ending;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliderKind {
+    Volume,
+    Brightness,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     /// The workspace dots at the left of the panel.
     Activities,
@@ -16,6 +22,11 @@ pub enum Target {
     PreviousMonth,
     NextMonth,
     DarkStyle,
+    MuteSpeaker,
+    Slider(SliderKind),
+    Wireless,
+    Bluetooth,
+    PowerMode,
     /// The button that shows or hides the ways to leave.
     PowerButton,
     LockButton,
@@ -53,6 +64,11 @@ impl Target {
                 | Target::PreviousMonth
                 | Target::NextMonth
                 | Target::DarkStyle
+                | Target::MuteSpeaker
+                | Target::Slider(_)
+                | Target::Wireless
+                | Target::Bluetooth
+                | Target::PowerMode
                 | Target::PowerButton
                 | Target::LockButton
                 | Target::Suspend
@@ -83,6 +99,14 @@ impl Targets {
     /// Adds a part behind the ones added before.
     pub fn add(&mut self, rect: Rect, target: Target) {
         self.areas.push((rect, target));
+    }
+
+    /// Returns where a part is, if it is on the screen.
+    pub fn area(&self, target: Target) -> Option<Rect> {
+        self.areas
+            .iter()
+            .find(|(_, other)| *other == target)
+            .map(|(rect, _)| *rect)
     }
 
     pub fn at(&self, position: Point) -> Option<Target> {
