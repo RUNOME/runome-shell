@@ -11,6 +11,7 @@ use rtk::{Align, Color, Point, Rect, Size, TextStyle};
 
 use crate::{
     app_system::AppSystem,
+    app_system::SETTINGS_APP,
     background::Background,
     layout::{Grid, OverviewLayout, stage},
     painter::{Cached, Look, Painter, TEXT_SIZE},
@@ -34,15 +35,14 @@ const PREVIEW_ICON_SIZE: f32 = 56.0;
 const CLOSE_SIZE: f32 = 32.0;
 /// Workspaces further away than this are off the screen.
 const VISIBLE_NEIGHBORS: f32 = 1.5;
-/// Applications in the dash before the user changes it, as desktop entry names.
-const FAVORITES: &[&str] = &[
-    "firefox",
-    "org.mozilla.firefox",
-    "org.gnome.Nautilus",
-    "org.gnome.Calendar",
-    "org.gnome.TextEditor",
-    "org.gnome.Console",
-    "org.gnome.Settings",
+/// Applications in the dash before the user changes it, as desktop entry names of which the first installed one counts.
+const FAVORITES: &[&[&str]] = &[
+    &["firefox", "org.mozilla.firefox"],
+    &["org.rnome.Nautilus", "org.gnome.Nautilus"],
+    &["org.gnome.Calendar"],
+    &["org.rnome.TextEditor", "org.gnome.TextEditor"],
+    &["org.rnome.Console", "org.gnome.Console"],
+    &[SETTINGS_APP, "org.gnome.Settings"],
 ];
 
 pub struct Overview {
@@ -512,7 +512,8 @@ fn dash_items(context: &OverviewContext) -> (Vec<DashItem>, Option<usize>) {
             running.push(app);
         }
     }
-    let favorites: Vec<usize> = FAVORITES.iter().filter_map(|id| context.apps.position(id)).collect();
+    let installed = |ids: &&[&str]| ids.iter().find_map(|id| context.apps.position(id));
+    let favorites: Vec<usize> = FAVORITES.iter().filter_map(installed).collect();
     let mut items: Vec<DashItem> = favorites
         .iter()
         .map(|app| DashItem {

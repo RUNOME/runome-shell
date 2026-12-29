@@ -4,6 +4,7 @@ mod app_system;
 mod background;
 mod devices;
 mod end_dialog;
+mod greeter;
 mod layout;
 mod level_popup;
 mod lock_screen;
@@ -13,10 +14,10 @@ mod notifications;
 mod overview;
 mod painter;
 mod panel;
+mod prompt;
 mod scene;
-mod service_link;
+mod screenshot;
 mod session;
-mod settings;
 mod shell;
 mod status;
 mod switcher;
@@ -26,13 +27,19 @@ mod title_bars;
 mod unlock;
 mod window_layout;
 
-use std::{env, path::PathBuf, process::ExitCode};
+use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
-use rmutter::{Compositor, Display};
-use tracing::error;
+use jiff::ZonedDateTime;
+use rdm::messages::GREETER_SOCKET;
+use rmutter::{Compositor, Display, Shell};
+use rustix::process::{Signal, set_parent_process_death_signal};
+use tracing::{error, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::shell::{RnomeShell, Role};
+use crate::{
+    greeter::Greeter,
+    shell::{RnomeShell, Role},
+};
 
 const HELP: &str = "rnome-shell, the RNOME desktop shell
 
@@ -42,10 +49,13 @@ Usage: rnome-shell [options] [-- program arguments...]
   --scale NUMBER    Draw everything larger, such as 1.25 or 2
   --nested          Run in a window even if no other desktop is found
   --session         Take part in the session of the rnome-session program
+  --greeter         Show the login screen of the rdm login manager instead of a desktop
+  --socket FILE     Where the login screen finds the login manager
   --help            Show this text
 
 The desktop runs in a window when another desktop is running, and on the whole screen otherwise.";
 
+const SECONDS_PER_MINUTE: u64 = 60;
 const SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.5..=4.0;
 
 #[derive(Debug, Default, PartialEq)]
@@ -57,6 +67,9 @@ struct Options {
     is_nested: bool,
     is_in_session: bool,
     is_help: bool,
+    is_greeter: bool,
+    /// The place of the login manager.
+    socket: Option<PathBuf>,
 }
 
 fn parse_options(arguments: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -65,6 +78,8 @@ fn parse_options(arguments: impl IntoIterator<Item = String>) -> Result<Options,
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--help" | "-h" => options.is_help = true,
+            "--greeter" => options.is_greeter = true,
+            "--socket" => options.socket = Some(arguments.next().ok_or("--socket needs a file")?.into()),
             "--nested" => options.is_nested = true,
             "--session" => options.is_in_session = true,
             "--wallpaper" => {
@@ -90,6 +105,12 @@ fn is_inside_desktop() -> bool {
         .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
+/// Returns the time until the clock shows something else.
+fn until_next_minute(now: &ZonedDateTime) -> Duration {
+    let second = u64::try_from(now.second()).unwrap_or_default();
+    Duration::from_secs(SECONDS_PER_MINUTE.saturating_sub(second).max(1))
+}
+
 fn main() -> ExitCode {
     let options = match parse_options(env::args().skip(1)) {
         Ok(options) => options,
@@ -107,19 +128,28 @@ fn main() -> ExitCode {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
+    if (options.is_in_session || options.is_greeter)
+        && let Err(error) = set_parent_process_death_signal(Some(Signal::TERM))
+    {
+        warn!(%error, "The desktop may stay when its session process is gone");
+    }
     let is_window = options.is_nested || is_inside_desktop();
     let role = Role {
         is_in_session: options.is_in_session,
         owns_screen: !is_window,
     };
-    let shell = RnomeShell::new(options.wallpaper.as_deref(), options.program, role);
+    let shell: Box<dyn Shell> = if options.is_greeter {
+        let socket = options.socket.unwrap_or_else(|| GREETER_SOCKET.into());
+        Box::new(Greeter::new(socket))
+    } else {
+        Box::new(RnomeShell::new(options.wallpaper.as_deref(), options.program, role))
+    };
     let display = if is_window {
-        let scale = options.scale.unwrap_or(1.0);
-        Display::Window { scale }
+        Display::Window { scale: options.scale }
     } else {
         Display::Screen { scale: options.scale }
     };
-    match Compositor::run(Box::new(shell), display) {
+    match Compositor::run(shell, display) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!(%error, "The desktop stopped");

@@ -1,22 +1,15 @@
 //! What the computer can do besides showing windows, such as sound, brightness and radios.
 
-pub mod bluetooth;
 pub mod brightness;
-pub mod network;
 pub mod players;
-pub mod power_mode;
-pub mod sound;
 
 use rmutter::Waker;
+use rnome_settings_daemon::client::{
+    ServiceLink, bluetooth::Bluetooth, network::WirelessNetwork, power_mode::PowerModes, sound::Sound,
+};
 
-use crate::service_link::ServiceLink;
-
-use bluetooth::Bluetooth;
 use brightness::Brightness;
-use network::WirelessNetwork;
 use players::Players;
-use power_mode::PowerModes;
-use sound::Sound;
 
 /// Everything the system menu and the media keys change.
 pub struct Devices {
@@ -30,13 +23,17 @@ pub struct Devices {
 
 impl Devices {
     pub fn start(waker: &Waker) -> std::io::Result<Self> {
+        let wake = || {
+            let waker = waker.clone();
+            move || waker.wake()
+        };
         Ok(Self {
-            sound: Sound::start(waker.clone())?,
+            sound: Sound::start(wake())?,
             brightness: Brightness::start()?,
             players: Players::start()?,
-            network: ServiceLink::start(waker.clone())?,
-            bluetooth: ServiceLink::start(waker.clone())?,
-            power_mode: ServiceLink::start(waker.clone())?,
+            network: ServiceLink::start(wake())?,
+            bluetooth: ServiceLink::start(wake())?,
+            power_mode: ServiceLink::start(wake())?,
         })
     }
 

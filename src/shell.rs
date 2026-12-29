@@ -6,14 +6,21 @@ use std::{
 };
 
 use jiff::{ToSpan, ZonedDateTime, civil::Date};
+use rlibadwaita::ColorScheme;
 use rmutter::{
-    Actor, Compositor, Insets, KeyPress, Keysym, MediaKey, MouseButton, Shell, ShellAction, Texture, TitleBar, WindowId,
+    Actor, Compositor, Insets, KeyPress, Keysym, MediaKey, MouseButton, Picture, PicturePart, Preferences, Shell,
+    ShellAction, Texture, TitleBar, WindowId,
+};
+use rnome_settings_daemon::{
+    Settings,
+    client::{SettingsLink, bluetooth::BluetoothRequest},
+    settings::{MAX_POINTER_SPEED, layout_parts},
 };
 use rtk::{Point, Rect, Size};
 use tracing::{debug, error, warn};
 
 use crate::{
-    app_system::AppSystem,
+    app_system::{AppSystem, SETTINGS_APP},
     background::Background,
     devices::{Devices, players::PlayerCommand},
     end_dialog::{EndDialog, EndDialogPicture},
@@ -27,22 +34,21 @@ use crate::{
     painter::{Cached, Look, Painter},
     panel::{Notice, Panel, PanelContent, clock_text},
     scene::Scene,
-    service_link::ServiceLink,
+    screenshot::{self, Chooser, ChooserPicture, Saver},
     session::{Ending, SessionLink},
-    settings::{Settings, SettingsService},
     status::Status,
     switcher::{Switcher, SwitcherItem},
     system_menu::{self, SystemContent, SystemMenu, power_items, slider_level},
-    targets::{SliderKind, Target, Targets},
+    targets::{SettingsPage, SliderKind, Target, Targets},
     title_bars::TitleBars,
     unlock::Unlocker,
+    until_next_minute,
 };
 
 /// How often the battery and network are read.
 const STATUS_INTERVAL: Duration = Duration::from_secs(10);
 /// How much one press of a key changes the volume or brightness.
 const LEVEL_STEP: f32 = 0.05;
-const SECONDS_PER_MINUTE: u64 = 60;
 
 /// What this shell is in charge of.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,8 +84,15 @@ pub struct RnomeShell {
     dialog_picture: EndDialogPicture,
     role: Role,
     /// None when its thread could not start, and the defaults apply.
-    settings_link: Option<ServiceLink<SettingsService>>,
-    settings: Settings,
+    settings_link: Option<SettingsLink>,
+    /// The question which part of the screen to take a picture of.
+    picture_chooser: Option<Chooser>,
+    chooser_picture: ChooserPicture,
+    /// The area of the picture that is being taken.
+    picture_area: Option<Rect>,
+    picture_saver: Saver,
+    /// Whether the computer sleeps already because nobody used it.
+    has_suspended: bool,
     /// Whether a wallpaper was given at the start, which wins over the setting.
     has_own_wallpaper: bool,
     /// Shown while the desktop is locked.
@@ -103,6 +116,18 @@ pub struct RnomeShell {
     scroll_rest: f64,
     /// The moment the last frame shows.
     painted_at: Instant,
+}
+
+/// Returns what the compositor needs to know of the settings.
+fn preferences(settings: &Settings) -> Preferences {
+    let (layout, variant) = layout_parts(&settings.keyboard_layout).unwrap_or_default();
+    Preferences {
+        scale: settings.scale(),
+        pointer_speed: f64::from(settings.pointer_speed) / f64::from(MAX_POINTER_SPEED),
+        has_natural_scrolling: settings.has_natural_scrolling,
+        has_tap_to_click: settings.has_tap_to_click,
+        keyboard_layout: (layout.to_owned(), variant.to_owned()),
+    }
 }
 
 impl RnomeShell {
@@ -130,7 +155,11 @@ impl RnomeShell {
             dialog_picture: EndDialogPicture::default(),
             role,
             settings_link: None,
-            settings: Settings::default(),
+            picture_chooser: None,
+            chooser_picture: ChooserPicture::default(),
+            picture_area: None,
+            picture_saver: Saver::new(),
+            has_suspended: false,
             has_own_wallpaper: wallpaper.is_some(),
             lock_screen: None,
             unlocker: Unlocker::find(),
@@ -153,7 +182,7 @@ impl RnomeShell {
     fn panel_symbols(&self) -> Vec<String> {
         let mut symbols = vec![self.status.network.symbol().to_owned()];
         if let Some(devices) = &self.devices {
-            if !devices.bluetooth.state().connected.is_empty() {
+            if !devices.bluetooth.state().connected().is_empty() {
                 symbols.push("bluetooth-active-symbolic".to_owned());
             }
             let speaker = devices.sound.state().speaker;
@@ -170,14 +199,16 @@ impl RnomeShell {
         } else {
             &[]
         };
+        let has_settings = self.apps.position(SETTINGS_APP).is_some();
         SystemContent {
             look: self.painter.look,
             battery: self.status.battery,
             hovered: self.hovered.filter(|target| target.is_in_menu()),
             power_items,
             can_lock: self.unlocker.is_some(),
+            has_settings,
             sliders: self.devices.as_ref().map(system_menu::sliders).unwrap_or_default(),
-            tiles: system_menu::tiles(self.devices.as_ref(), self.painter.look.scheme),
+            tiles: system_menu::tiles(self.devices.as_ref(), self.painter.look.scheme, has_settings),
         }
     }
 
@@ -276,7 +307,10 @@ impl RnomeShell {
         match target {
             Target::MuteSpeaker => devices.sound.toggle_speaker(),
             Target::Wireless => devices.network.request(!devices.network.state().is_on),
-            Target::Bluetooth => devices.bluetooth.request(!devices.bluetooth.state().is_on),
+            Target::Bluetooth => {
+                let is_on = devices.bluetooth.state().is_on;
+                devices.bluetooth.request(BluetoothRequest::Power(!is_on));
+            }
             Target::PowerMode => {
                 if let Some(mode) = devices.power_mode.state().next() {
                     devices.power_mode.request(mode);
@@ -290,34 +324,134 @@ impl RnomeShell {
     fn toggle_scheme(&mut self) {
         let scheme = self.painter.look.scheme.toggled();
         self.painter.look.scheme = scheme;
-        if let Some(link) = &self.settings_link {
-            link.request(scheme);
+        if let Some(link) = &mut self.settings_link {
+            link.change(|settings| settings.is_dark = scheme == ColorScheme::Dark);
         }
     }
 
-    fn follow_settings(&mut self) {
+    fn toggle_do_not_disturb(&mut self) {
+        let is_on = !self.tray.is_do_not_disturb;
+        self.tray.is_do_not_disturb = is_on;
+        if let Some(link) = &mut self.settings_link {
+            link.change(|settings| settings.is_do_not_disturb = is_on);
+        }
+    }
+
+    fn follow_settings(&mut self, compositor: &mut Compositor) {
         let Some(link) = &mut self.settings_link else {
             return;
         };
         if !link.has_changed() {
             return;
         }
-        // The last settings stay when the service stops.
-        let Some(settings) = link.state().clone() else {
+        let settings = link.settings();
+        self.painter.look.scheme = if settings.is_dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        };
+        self.tray.is_do_not_disturb = settings.is_do_not_disturb;
+        if !self.has_own_wallpaper {
+            self.background.set_file(settings.wallpaper_file());
+        }
+        compositor.set_preferences(preferences(settings));
+    }
+
+    fn start_picture(&mut self, compositor: &mut Compositor, part: PicturePart) {
+        if self.lock_screen.is_some() {
+            return;
+        }
+        match part {
+            PicturePart::Chosen => {
+                self.picture_chooser = Some(Chooser::default());
+                return;
+            }
+            PicturePart::Screen => self.picture_area = None,
+            PicturePart::ActiveWindow => {
+                let window = compositor.focused_window().and_then(|id| compositor.window(id));
+                self.picture_area = window.map(|managed| {
+                    let frame = managed.frame();
+                    Rect::new(
+                        frame.loc.x as f32,
+                        frame.loc.y as f32,
+                        frame.size.w as f32,
+                        frame.size.h as f32,
+                    )
+                });
+            }
+        }
+        compositor.take_picture();
+    }
+
+    /// Takes a picture of the chosen area, without the question itself.
+    fn take_chosen_picture(&mut self, compositor: &mut Compositor) {
+        if let Some(chooser) = self.picture_chooser.take() {
+            self.picture_area = chooser.area();
+            compositor.take_picture();
+        }
+    }
+
+    /// Copies a picture that was saved and tells the user about it.
+    fn follow_pictures(&mut self, compositor: &mut Compositor, now: Instant) {
+        while let Some(mut result) = self.picture_saver.result() {
+            if let Ok(saved) = &result {
+                compositor.copy("image/png", saved.png.clone());
+            }
+            for old in self.tray.add(screenshot::notification(&mut result), now) {
+                self.report_closed(old, CloseReason::Expired);
+            }
+        }
+    }
+
+    fn open_settings(&mut self, compositor: &mut Compositor) {
+        self.menu = None;
+        if let Some(app) = self.apps.position(SETTINGS_APP) {
+            self.open_from_dash(compositor, app);
+        }
+    }
+
+    /// Opens one page of the settings in place of an open settings window.
+    fn open_settings_page(&mut self, compositor: &mut Compositor, page: SettingsPage) {
+        self.menu = None;
+        let Some(app) = self.apps.position(SETTINGS_APP) else {
             return;
         };
-        self.settings = settings;
-        self.painter.look.scheme = self.settings.scheme;
-        if !self.has_own_wallpaper {
-            self.background.set_file(self.settings.wallpaper.as_deref());
+        if let Some(old) = self.last_window(compositor, app) {
+            compositor.close_window(old);
         }
+        let mut command = self.apps.apps()[app].command.clone();
+        command.push(page.argument().to_owned());
+        compositor.launch(&command);
+        self.overview.hide();
     }
 
     /// Returns the time until the screen locks by itself, or nothing when it does not.
     fn until_lock(&self, compositor: &Compositor) -> Option<Duration> {
         let may_lock = self.role.owns_screen && self.lock_screen.is_none() && self.unlocker.is_some();
-        let lock_after = self.settings.lock_after().filter(|_| may_lock)?;
+        let settings = self.settings_link.as_ref()?.settings();
+        let lock_after = settings.lock_after().filter(|_| may_lock)?;
         Some(lock_after.saturating_sub(compositor.idle_time()))
+    }
+
+    /// Returns the time until the computer sleeps by itself, or nothing when it does not.
+    fn until_suspend(&self, compositor: &Compositor) -> Option<Duration> {
+        let may_suspend = self.role.owns_screen && self.session.is_some() && !self.has_suspended;
+        let settings = self.settings_link.as_ref()?.settings();
+        let suspend_after = settings.suspend_after().filter(|_| may_suspend)?;
+        Some(suspend_after.saturating_sub(compositor.idle_time()))
+    }
+
+    /// Lets the computer sleep once each time nobody uses it for long.
+    fn follow_idle_time(&mut self, compositor: &Compositor) {
+        if compositor.idle_time() < STATUS_INTERVAL {
+            self.has_suspended = false;
+        }
+        if self.until_suspend(compositor) == Some(Duration::ZERO)
+            && let Some(session) = &self.session
+        {
+            self.has_suspended = true;
+            session.suspend();
+        }
     }
 
     fn refresh_status(&mut self, now: Instant) {
@@ -587,6 +721,8 @@ impl RnomeShell {
             }
             Target::PowerButton => self.is_power_open = !self.is_power_open,
             Target::LockButton => self.lock(compositor),
+            Target::SettingsButton => self.open_settings(compositor),
+            Target::SettingsPage(page) => self.open_settings_page(compositor, page),
             Target::Suspend => {
                 self.menu = None;
                 if let Some(session) = &self.session {
@@ -598,7 +734,7 @@ impl RnomeShell {
             Target::CloseNotification(id) => self.close_notification(id, CloseReason::Dismissed),
             Target::NotificationAction { id, index } => self.press_notification_button(id, index),
             Target::ClearNotifications => self.clear_notifications(),
-            Target::DoNotDisturb => self.tray.is_do_not_disturb = !self.tray.is_do_not_disturb,
+            Target::DoNotDisturb => self.toggle_do_not_disturb(),
             Target::DialogCancel => self.dialog = None,
             Target::DialogConfirm => self.leave(compositor),
             Target::Window(id) => self.show_window(compositor, id),
@@ -615,6 +751,12 @@ impl RnomeShell {
             Target::ShowApps => self.overview.show(stage::APPS),
             Target::App(app) => self.launch(compositor, app),
             Target::GridPage(page) => self.overview.show_page(page),
+            // These are only on the login screen.
+            Target::GreeterAccount(_)
+            | Target::GreeterBack
+            | Target::GreeterDesktops
+            | Target::GreeterDesktop(_)
+            | Target::GreeterPower(_) => {}
             Target::Surface | Target::Search | Target::Slider(_) => {}
         }
     }
@@ -691,8 +833,10 @@ impl RnomeShell {
     fn next_paint(&self, compositor: &Compositor, clock: &ZonedDateTime) -> Duration {
         let until_banner_ends = self.tray.until_change(self.painted_at);
         let until_popup_ends = self.level_popup.until_change(self.painted_at);
-        [self.until_lock(compositor), until_banner_ends, until_popup_ends]
+        let until_idle = [self.until_lock(compositor), self.until_suspend(compositor)];
+        until_idle
             .into_iter()
+            .chain([until_banner_ends, until_popup_ends])
             .flatten()
             .fold(until_next_minute(clock), Duration::min)
     }
@@ -789,12 +933,6 @@ impl RnomeShell {
     }
 }
 
-/// Returns the time until the clock shows something else.
-fn until_next_minute(now: &ZonedDateTime) -> Duration {
-    let second = u64::try_from(now.second()).unwrap_or_default();
-    Duration::from_secs(SECONDS_PER_MINUTE.saturating_sub(second).max(1))
-}
-
 impl Shell for RnomeShell {
     fn started(&mut self, compositor: &mut Compositor) {
         if self.unlocker.is_none() {
@@ -815,7 +953,8 @@ impl Shell for RnomeShell {
                 Err(error) => error!(%error, "Could not talk to the session"),
             }
         }
-        match ServiceLink::start(compositor.waker()) {
+        let waker = compositor.waker();
+        match SettingsLink::start(move || waker.wake()) {
             Ok(link) => self.settings_link = Some(link),
             Err(error) => error!(%error, "Could not follow the settings"),
         }
@@ -843,11 +982,13 @@ impl Shell for RnomeShell {
         self.painted_at = now;
         self.screen = screen;
         self.painter.look.scale = scale;
-        self.follow_settings();
+        self.follow_settings(compositor);
         self.refresh_status(now);
         self.title_bars.keep(|id| compositor.window(id).is_some());
         let was_locked = self.lock_screen.is_some();
         self.follow_lock(compositor);
+        self.follow_idle_time(compositor);
+        self.follow_pictures(compositor, now);
         self.follow_notifications(compositor, now);
         compositor.redraw_after(self.next_paint(compositor, &clock));
         if self.lock_screen.is_some() {
@@ -861,6 +1002,11 @@ impl Shell for RnomeShell {
             dialog.refused(refusal);
         }
         let mut scene = Scene::default();
+        if let Some(chooser) = &self.picture_chooser {
+            let shade = self.background.shade(&self.painter);
+            self.chooser_picture
+                .paint(chooser, screen, &shade, &mut self.painter, &mut scene);
+        }
         self.level_popup.paint(screen, now, &mut self.painter, &mut scene);
         if let Some(dialog) = &self.dialog {
             let shade = self.background.shade(&self.painter);
@@ -902,11 +1048,16 @@ impl Shell for RnomeShell {
     }
 
     fn has_keyboard(&self) -> bool {
-        self.overview.is_open() || self.menu.is_some() || self.switcher.is_open() || self.dialog.is_some()
+        let has_question = self.dialog.is_some() || self.picture_chooser.is_some();
+        has_question || self.overview.is_open() || self.menu.is_some() || self.switcher.is_open()
     }
 
     fn pointer_moved(&mut self, _compositor: &mut Compositor, position: Point) -> bool {
         if self.lock_screen.is_some() {
+            return true;
+        }
+        if let Some(chooser) = &mut self.picture_chooser {
+            chooser.drag(position);
             return true;
         }
         if let Some(Target::Slider(slider)) = self.pressed {
@@ -921,6 +1072,15 @@ impl Shell for RnomeShell {
         if let Some(lock_screen) = &mut self.lock_screen {
             self.pressed = None;
             lock_screen.ask();
+            return true;
+        }
+        if let Some(chooser) = &mut self.picture_chooser {
+            match (button, is_pressed) {
+                (MouseButton::Left, true) => chooser.press(position),
+                (MouseButton::Left, false) => chooser.release(),
+                (_, true) => self.picture_chooser = None,
+                (_, false) => {}
+            }
             return true;
         }
         let target = self.targets.at(position);
@@ -980,7 +1140,13 @@ impl Shell for RnomeShell {
             }
             return;
         }
-        if self.dialog.is_some() {
+        if self.picture_chooser.is_some() {
+            match press.key {
+                Keysym::Escape => self.picture_chooser = None,
+                Keysym::Return | Keysym::KP_Enter | Keysym::space => self.take_chosen_picture(compositor),
+                _ => {}
+            }
+        } else if self.dialog.is_some() {
             match press.key {
                 Keysym::Escape => self.dialog = None,
                 Keysym::Return | Keysym::KP_Enter => self.leave(compositor),
@@ -1025,10 +1191,17 @@ impl Shell for RnomeShell {
                     self.show_window(compositor, id);
                 }
             }
+            ShellAction::TakePicture(part) => self.start_picture(compositor, part),
             ShellAction::WorkspaceChanged => {
                 self.overview.scroll_to_workspace(compositor.workspaces().active());
             }
         }
+    }
+
+    fn picture_taken(&mut self, compositor: &mut Compositor, picture: Picture) {
+        let scale = self.painter.look.scale;
+        self.picture_saver
+            .save(picture, self.picture_area.take(), scale, compositor.waker());
     }
 }
 

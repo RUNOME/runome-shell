@@ -4,6 +4,9 @@ use std::{collections::HashSet, env, fs, path::Path};
 
 use rtk::icons::data_folders;
 
+/// The desktop entry of the settings window.
+pub const SETTINGS_APP: &str = "org.rnome.Settings";
+
 const DESKTOP_NAMES: &[&str] = &["RNOME", "GNOME"];
 const FALLBACK_ICON: &str = "application-x-executable";
 /// Terminals to run text programs in, with the option that comes before the command.

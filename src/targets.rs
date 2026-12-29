@@ -1,5 +1,6 @@
 //! Parts of the desktop that react to the pointer.
 
+use rdm::messages::PowerAction;
 use rmutter::WindowId;
 use rtk::{Point, Rect};
 
@@ -9,6 +10,23 @@ use crate::session::Ending;
 pub enum SliderKind {
     Volume,
     Brightness,
+}
+
+/// A page of the settings that the system menu opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPage {
+    Wireless,
+    Bluetooth,
+}
+
+impl SettingsPage {
+    /// Returns the name that the settings program takes on its command line.
+    pub fn argument(self) -> &'static str {
+        match self {
+            SettingsPage::Wireless => "wifi",
+            SettingsPage::Bluetooth => "bluetooth",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +48,9 @@ pub enum Target {
     /// The button that shows or hides the ways to leave.
     PowerButton,
     LockButton,
+    SettingsButton,
+    /// The arrow of a tile, which opens a page of the settings.
+    SettingsPage(SettingsPage),
     Suspend,
     Leave(Ending),
     Notification(u32),
@@ -53,6 +74,13 @@ pub enum Target {
     /// An application in the grid or the search results.
     App(usize),
     GridPage(usize),
+    /// An account on the login screen, or the place after the last for other names.
+    GreeterAccount(usize),
+    GreeterBack,
+    /// The button that shows or hides the list of desktops.
+    GreeterDesktops,
+    GreeterDesktop(usize),
+    GreeterPower(PowerAction),
 }
 
 impl Target {
@@ -71,6 +99,8 @@ impl Target {
                 | Target::PowerMode
                 | Target::PowerButton
                 | Target::LockButton
+                | Target::SettingsButton
+                | Target::SettingsPage(_)
                 | Target::Suspend
                 | Target::Leave(_)
                 | Target::Clock

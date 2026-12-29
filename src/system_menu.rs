@@ -2,7 +2,8 @@
 
 use rlibadwaita::ColorScheme;
 use rmutter::Texture;
-use rtk::{Canvas, Point, Rect, Size, TextStyle, Weight};
+use rnome_settings_daemon::client::power_mode::PowerMode;
+use rtk::{Canvas, Color, Point, Rect, Size, TextStyle, Weight};
 
 use crate::{
     devices::Devices,
@@ -12,7 +13,7 @@ use crate::{
     scene::Scene,
     session::Ending,
     status::Battery,
-    targets::{SliderKind, Target},
+    targets::{SettingsPage, SliderKind, Target},
 };
 
 const WIDTH: f32 = 380.0;
@@ -41,6 +42,8 @@ pub struct Tile {
     name: String,
     detail: Option<String>,
     is_on: bool,
+    /// The settings behind the arrow, if there is one.
+    pub page: Option<SettingsPage>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +62,7 @@ pub struct SystemContent {
     /// The ways to leave, which are empty until the user asks for them.
     pub power_items: &'static [Target],
     pub can_lock: bool,
+    pub has_settings: bool,
     pub sliders: Vec<Slider>,
     pub tiles: Vec<Tile>,
 }
@@ -112,6 +116,7 @@ fn wireless_tile(devices: &Devices) -> Option<Tile> {
         name: "Wi-Fi".to_owned(),
         detail: wireless.name.clone().filter(|_| wireless.is_on),
         is_on: wireless.is_on,
+        page: Some(SettingsPage::Wireless),
     })
 }
 
@@ -125,12 +130,13 @@ fn bluetooth_tile(devices: &Devices) -> Option<Tile> {
             "bluetooth-disabled-symbolic"
         }),
         name: "Bluetooth".to_owned(),
-        detail: match bluetooth.connected.as_slice() {
+        detail: match bluetooth.connected()[..] {
             [] => None,
-            [device] => Some(device.clone()),
-            devices => Some(format!("{} devices", devices.len())),
+            [device] => Some(device.to_owned()),
+            ref devices => Some(format!("{} devices", devices.len())),
         },
         is_on: bluetooth.is_on,
+        page: Some(SettingsPage::Bluetooth),
     })
 }
 
@@ -141,18 +147,20 @@ fn power_mode_tile(devices: &Devices) -> Option<Tile> {
         symbol: TileSymbol::Named(mode.symbol()),
         name: "Power Mode".to_owned(),
         detail: Some(mode.name().to_owned()),
-        is_on: mode != crate::devices::power_mode::PowerMode::Balanced,
+        is_on: mode != PowerMode::Balanced,
+        page: None,
     })
 }
 
-/// Lists the tiles for what this computer has.
-pub fn tiles(devices: Option<&Devices>, scheme: ColorScheme) -> Vec<Tile> {
+/// Lists the tiles for what this computer has, with arrows only when there is a settings program.
+pub fn tiles(devices: Option<&Devices>, scheme: ColorScheme, has_settings: bool) -> Vec<Tile> {
     let dark_style = Tile {
         target: Target::DarkStyle,
         symbol: TileSymbol::HalfCircle,
         name: "Dark Style".to_owned(),
         detail: None,
         is_on: scheme == ColorScheme::Dark,
+        page: None,
     };
     let of_devices = devices
         .into_iter()
@@ -164,7 +172,11 @@ pub fn tiles(devices: Option<&Devices>, scheme: ColorScheme) -> Vec<Tile> {
             ]
         })
         .flatten();
-    of_devices.chain([dark_style]).collect()
+    let mut tiles: Vec<_> = of_devices.chain([dark_style]).collect();
+    if !has_settings {
+        tiles.iter_mut().for_each(|tile| tile.page = None);
+    }
+    tiles
 }
 
 struct SliderLayout {
@@ -177,6 +189,7 @@ struct SystemLayout {
     battery: Rect,
     power: Rect,
     lock: Rect,
+    settings: Rect,
     /// The area behind the ways to leave.
     power_list: Rect,
     sliders: Vec<SliderLayout>,
@@ -219,6 +232,7 @@ fn system_layout(content: &SystemContent) -> SystemLayout {
         size: Size::new(WIDTH, bottom + PADDING),
         battery: Rect::new(PADDING, PADDING, width / 2.0, BUTTON_SIZE),
         lock: power.translated(-BUTTON_SIZE - SPACING, 0.0),
+        settings: power.translated((-BUTTON_SIZE - SPACING) * if content.can_lock { 2.0 } else { 1.0 }, 0.0),
         power,
         power_list,
         sliders,
@@ -226,13 +240,30 @@ fn system_layout(content: &SystemContent) -> SystemLayout {
     }
 }
 
-fn draw_tile(canvas: &mut Canvas, painter: &mut Painter, rect: Rect, tile: &Tile, is_hovered: bool) {
+/// Returns the part of a tile with the arrow.
+fn arrow_rect(tile: Rect) -> Rect {
+    const ARROW_WIDTH: f32 = 40.0;
+    Rect::new(tile.right() - ARROW_WIDTH, tile.y, ARROW_WIDTH, tile.height)
+}
+
+fn draw_arrow(canvas: &mut Canvas, painter: &mut Painter, tile: Rect, ink: Color, is_hovered: bool) {
+    const LIT_SIZE: f32 = 32.0;
+    const LIT_OPACITY: f32 = 0.15;
+    let center = arrow_rect(tile).center();
+    if is_hovered {
+        canvas.fill_circle(center, LIT_SIZE / 2.0, ink.with_opacity(LIT_OPACITY));
+    }
+    let symbol = Rect::centered_at(center, Size::new(SYMBOL_SIZE, SYMBOL_SIZE));
+    painter.symbol(canvas, "go-next-symbolic", symbol, ink);
+}
+
+fn draw_tile(canvas: &mut Canvas, painter: &mut Painter, rect: Rect, tile: &Tile, hovered: Option<Target>) {
     const SYMBOL_MARGIN: f32 = 16.0;
     const TEXT_MARGIN: f32 = 10.0;
     const LINE_HEIGHT: f32 = 18.0;
     let palette = painter.palette();
     // A tile that is on swaps the colors of text and menu.
-    let (background, ink) = match (tile.is_on, is_hovered) {
+    let (background, ink) = match (tile.is_on, hovered == Some(tile.target)) {
         (true, _) => (palette.text, palette.popover),
         (false, true) => (palette.control_hover, palette.text),
         (false, false) => (palette.control, palette.text),
@@ -245,7 +276,14 @@ fn draw_tile(canvas: &mut Canvas, painter: &mut Painter, rect: Rect, tile: &Tile
         TileSymbol::HalfCircle => canvas.fill_half_circle(symbol_rect, ink),
     }
     let text_x = symbol_rect.right() + TEXT_MARGIN;
-    let text_width = rect.right() - SYMBOL_MARGIN - text_x;
+    let text_end = match tile.page {
+        Some(page) => {
+            draw_arrow(canvas, painter, rect, ink, hovered == Some(Target::SettingsPage(page)));
+            arrow_rect(rect).x
+        }
+        None => rect.right() - SYMBOL_MARGIN,
+    };
+    let text_width = text_end - text_x;
     let name_style = TextStyle::new(TEXT_SIZE, ink).weight(Weight::Bold);
     let Some(detail) = &tile.detail else {
         let name_rect = Rect::new(text_x, rect.y, text_width, rect.height);
@@ -311,13 +349,17 @@ fn draw_system(content: &SystemContent, places: &SystemLayout, painter: &mut Pai
         let lock_symbol = "system-lock-screen-symbolic";
         round_button(&mut canvas, painter, lock_symbol, places.lock, is_lit);
     }
+    if content.has_settings {
+        let is_lit = hovers(Target::SettingsButton);
+        round_button(&mut canvas, painter, "emblem-system-symbolic", places.settings, is_lit);
+    }
     draw_power_list(&mut canvas, painter, content, places.power_list);
     for (slider, place) in content.sliders.iter().zip(&places.sliders) {
         let is_lit = slider.kind == SliderKind::Volume && hovers(Target::MuteSpeaker);
         draw_slider(&mut canvas, painter, slider, place, is_lit);
     }
     for (tile, rect) in content.tiles.iter().zip(&places.tiles) {
-        draw_tile(&mut canvas, painter, *rect, tile, hovers(tile.target));
+        draw_tile(&mut canvas, painter, *rect, tile, content.hovered);
     }
     Texture::new(&canvas)
 }
@@ -366,6 +408,9 @@ impl SystemMenu {
         if content.can_lock {
             target(places.lock, Target::LockButton);
         }
+        if content.has_settings {
+            target(places.settings, Target::SettingsButton);
+        }
         for (index, item) in content.power_items.iter().enumerate() {
             target(power_row(places.power_list, index), *item);
         }
@@ -376,6 +421,9 @@ impl SystemMenu {
             target(place.track, Target::Slider(slider.kind));
         }
         for (tile, place) in content.tiles.iter().zip(&places.tiles) {
+            if let Some(page) = tile.page {
+                target(arrow_rect(*place), Target::SettingsPage(page));
+            }
             target(*place, tile.target);
         }
         scene.target(rect, Target::Surface);
@@ -409,8 +457,9 @@ mod tests {
             hovered: None,
             power_items: &[],
             can_lock: false,
+            has_settings: false,
             sliders: Vec::new(),
-            tiles: tiles(None, ColorScheme::Dark),
+            tiles: tiles(None, ColorScheme::Dark, false),
         };
         let places = system_layout(&content);
         assert_eq!(places.tiles.len(), 1);
