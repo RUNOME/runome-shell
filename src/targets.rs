@@ -21,6 +21,15 @@ pub enum Target {
     LockButton,
     Suspend,
     Leave(Ending),
+    Notification(u32),
+    CloseNotification(u32),
+    /// A button of a message, counted from the left.
+    NotificationAction {
+        id: u32,
+        index: usize,
+    },
+    ClearNotifications,
+    DoNotDisturb,
     DialogCancel,
     DialogConfirm,
     Search,
@@ -33,6 +42,30 @@ pub enum Target {
     /// An application in the grid or the search results.
     App(usize),
     GridPage(usize),
+}
+
+impl Target {
+    /// Returns whether the part belongs to a menu, which stays open when it is clicked.
+    pub fn is_in_menu(self) -> bool {
+        matches!(
+            self,
+            Target::Surface
+                | Target::PreviousMonth
+                | Target::NextMonth
+                | Target::DarkStyle
+                | Target::PowerButton
+                | Target::LockButton
+                | Target::Suspend
+                | Target::Leave(_)
+                | Target::Clock
+                | Target::SystemMenu
+                | Target::Notification(_)
+                | Target::CloseNotification(_)
+                | Target::NotificationAction { .. }
+                | Target::ClearNotifications
+                | Target::DoNotDisturb
+        )
+    }
 }
 
 /// Remembers where the parts were drawn last, front to back.

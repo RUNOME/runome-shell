@@ -15,12 +15,25 @@ use crate::{
 const EDGE_MARGIN: f32 = 4.0;
 const BUTTON_PADDING: f32 = 14.0;
 const BUTTON_MARGIN: f32 = 3.0;
+/// Free space on both sides of the time, so it stays in the middle when a sign appears.
+const NOTICE_ROOM: f32 = 10.0;
 const DOT_SIZE: f32 = 8.0;
 const DOT_SPACING: f32 = 6.0;
 const PILL_WIDTH: f32 = 36.0;
 const SYMBOL_SIZE: f32 = 16.0;
 const SYMBOL_SPACING: f32 = 8.0;
 const IDLE_DOT_OPACITY: f32 = 0.5;
+
+/// What the clock says about messages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Notice {
+    #[default]
+    None,
+    /// Messages came that the user has not looked at.
+    Unseen,
+    /// Messages stay off the screen.
+    DoNotDisturb,
+}
 
 /// Everything the panel shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +48,7 @@ pub struct PanelContent {
     /// The button whose menu is open.
     pub open: Option<Target>,
     pub is_transparent: bool,
+    pub notice: Notice,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -62,7 +76,7 @@ fn symbols(status: &Status) -> Vec<String> {
 
 fn layout(content: &PanelContent, painter: &mut Painter) -> PanelLayout {
     let dots = content.workspace_count.saturating_sub(1) as f32 * (DOT_SIZE + DOT_SPACING) + PILL_WIDTH;
-    let clock = painter.text.measure(&content.clock, clock_style()).width;
+    let clock = painter.text.measure(&content.clock, clock_style()).width + NOTICE_ROOM * 2.0;
     let symbol_count = symbols(&content.status).len() as f32;
     let system = symbol_count * SYMBOL_SIZE + (symbol_count - 1.0) * SYMBOL_SPACING;
     let button = |x: f32, inner: f32| Rect::new(x, 0.0, inner + BUTTON_PADDING * 2.0, PANEL_HEIGHT);
@@ -107,6 +121,7 @@ fn draw(content: &PanelContent, places: &PanelLayout, painter: &mut Painter) -> 
         places.clock,
         clock_style().align(Align::Center),
     );
+    draw_notice(&mut canvas, content.notice, places.clock, painter);
     let mut x = places.system.x + BUTTON_PADDING;
     for name in symbols(&content.status) {
         let rect = Rect::new(x, (PANEL_HEIGHT - SYMBOL_SIZE) / 2.0, SYMBOL_SIZE, SYMBOL_SIZE);
@@ -114,6 +129,21 @@ fn draw(content: &PanelContent, places: &PanelLayout, painter: &mut Painter) -> 
         x += SYMBOL_SIZE + SYMBOL_SPACING;
     }
     Texture::new(&canvas)
+}
+
+/// Draws a sign in the free space right of the time.
+fn draw_notice(canvas: &mut Canvas, notice: Notice, clock: Rect, painter: &mut Painter) {
+    const DOT_RADIUS: f32 = 3.0;
+    const SIGN_SIZE: f32 = 12.0;
+    let center = Point::new(clock.right() - (BUTTON_PADDING + NOTICE_ROOM) / 2.0, PANEL_HEIGHT / 2.0);
+    match notice {
+        Notice::None => {}
+        Notice::Unseen => canvas.fill_circle(center, DOT_RADIUS, Color::WHITE),
+        Notice::DoNotDisturb => {
+            let rect = Rect::centered_at(center, Size::new(SIGN_SIZE, SIGN_SIZE));
+            painter.symbol(canvas, "notifications-disabled-symbolic", rect, Color::WHITE);
+        }
+    }
 }
 
 /// Draws one dot for each workspace, wider for the one in view.

@@ -3,7 +3,7 @@
 use jiff::{ToSpan, civil::Date};
 use rlibadwaita::ColorScheme;
 use rmutter::Texture;
-use rtk::{Align, Canvas, Rect, Size, TextStyle, Weight};
+use rtk::{Align, Canvas, Point, Rect, Size, TextStyle, Weight};
 
 use crate::{
     painter::{Cached, Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
@@ -26,6 +26,10 @@ const HEADING_HEIGHT: f32 = 64.0;
 const ROW_HEIGHT: f32 = 36.0;
 const BUTTON_SIZE: f32 = 32.0;
 const SYMBOL_SIZE: f32 = 16.0;
+/// Width of the messages next to the calendar.
+const LIST_WIDTH: f32 = 380.0;
+const SWITCH_SIZE: Size = Size::new(44.0, 24.0);
+const CLEAR_WIDTH: f32 = 80.0;
 const WEEKDAYS: [&str; 7] = ["S", "M", "T", "W", "T", "F", "S"];
 const TILE_HEIGHT: f32 = 48.0;
 const SYSTEM_WIDTH: f32 = 320.0;
@@ -52,6 +56,8 @@ pub struct CalendarContent {
     /// Any day of the month in view.
     pub month: Date,
     pub hovered: Option<Target>,
+    pub has_messages: bool,
+    pub is_do_not_disturb: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,6 +90,13 @@ fn power_item_name(item: Target) -> String {
         Target::Leave(ending) => format!("{}…", ending.name()),
         _ => "Suspend".to_owned(),
     }
+}
+
+/// Returns where the messages go inside of the open calendar menu.
+pub fn message_area(button: Rect, screen_width: f32) -> Rect {
+    let places = calendar_layout();
+    let menu = menu_rect(button, places.size, screen_width);
+    places.list.translated(menu.x, menu.y)
 }
 
 #[derive(Default)]
@@ -124,20 +137,30 @@ struct CalendarLayout {
     next: Rect,
     title: Rect,
     days: Rect,
+    /// The area for messages.
+    list: Rect,
+    do_not_disturb: Rect,
+    clear: Rect,
 }
 
 fn calendar_layout() -> CalendarLayout {
     let width = DAY_SIZE * DAYS_PER_WEEK as f32;
     let top = PADDING + HEADING_HEIGHT;
+    let left = PADDING + LIST_WIDTH + PADDING * 2.0;
     let button = |x: f32| Rect::new(x, top + (ROW_HEIGHT - BUTTON_SIZE) / 2.0, BUTTON_SIZE, BUTTON_SIZE);
     // One more row holds the names of the days.
     let days_height = DAY_SIZE * (WEEKS_SHOWN + 1) as f32;
+    let height = top + ROW_HEIGHT + days_height + PADDING;
+    let footer_y = height - PADDING - ROW_HEIGHT;
     CalendarLayout {
-        size: Size::new(width + PADDING * 2.0, top + ROW_HEIGHT + days_height + PADDING),
-        previous: button(PADDING),
-        next: button(PADDING + width - BUTTON_SIZE),
-        title: Rect::new(PADDING, top, width, ROW_HEIGHT),
-        days: Rect::new(PADDING, top + ROW_HEIGHT, width, days_height),
+        size: Size::new(left + width + PADDING, height),
+        previous: button(left),
+        next: button(left + width - BUTTON_SIZE),
+        title: Rect::new(left, top, width, ROW_HEIGHT),
+        days: Rect::new(left, top + ROW_HEIGHT, width, days_height),
+        list: Rect::new(PADDING, PADDING, LIST_WIDTH, footer_y - PADDING * 2.0),
+        do_not_disturb: Rect::new(PADDING, footer_y, LIST_WIDTH - CLEAR_WIDTH - PADDING, ROW_HEIGHT),
+        clear: Rect::new(PADDING + LIST_WIDTH - CLEAR_WIDTH, footer_y, CLEAR_WIDTH, ROW_HEIGHT),
     }
 }
 
@@ -145,7 +168,8 @@ fn draw_calendar(content: &CalendarContent, places: &CalendarLayout, painter: &m
     let palette = painter.palette();
     let mut canvas = painter.popover(places.size, RADIUS);
     let normal = TextStyle::new(TEXT_SIZE, palette.text);
-    let heading = Rect::new(PADDING, PADDING, places.title.width, HEADING_HEIGHT / 2.0 - 4.0);
+    draw_message_area(&mut canvas, content, places, painter);
+    let heading = Rect::new(places.title.x, PADDING, places.title.width, HEADING_HEIGHT / 2.0 - 4.0);
     let weekday = content.today.strftime("%A").to_string();
     let date = content.today.strftime("%B %-d, %Y").to_string();
     let dim = TextStyle::new(TEXT_SIZE, palette.dim_text);
@@ -200,6 +224,50 @@ fn draw_calendar(content: &CalendarContent, places: &CalendarLayout, painter: &m
             .draw(&mut canvas, &day.day().to_string(), rect, style.align(Align::Center));
     }
     Texture::new(&canvas)
+}
+
+/// Draws a switch that is filled when it is on.
+fn draw_switch(canvas: &mut Canvas, painter: &Painter, rect: Rect, is_on: bool) {
+    const KNOB_MARGIN: f32 = 3.0;
+    let palette = painter.palette();
+    let (background, knob) = if is_on {
+        (palette.text, palette.popover)
+    } else {
+        (palette.control_hover, palette.text)
+    };
+    let radius = rect.height / 2.0;
+    canvas.fill_rounded(rect, radius, background);
+    let x = if is_on { rect.right() - radius } else { rect.x + radius };
+    canvas.fill_circle(Point::new(x, rect.center().y), radius - KNOB_MARGIN, knob);
+}
+
+/// Draws everything around the messages.
+fn draw_message_area(canvas: &mut Canvas, content: &CalendarContent, places: &CalendarLayout, painter: &mut Painter) {
+    let palette = painter.palette();
+    let line_x = places.list.right() + PADDING;
+    let line = Rect::new(line_x, PADDING, 1.0, places.size.height - PADDING * 2.0);
+    canvas.fill(line, palette.popover_border);
+    if !content.has_messages {
+        let style = TextStyle::new(TEXT_SIZE, palette.dim_text).align(Align::Center);
+        painter.text.draw(canvas, "No Notifications", places.list, style);
+    }
+    let row = places.do_not_disturb;
+    let normal = TextStyle::new(TEXT_SIZE, palette.text);
+    painter.text.draw(canvas, "Do Not Disturb", row, normal);
+    let switch_y = row.center().y - SWITCH_SIZE.height / 2.0;
+    let switch_x = row.right() - SWITCH_SIZE.width;
+    let switch = Rect::new(switch_x, switch_y, SWITCH_SIZE.width, SWITCH_SIZE.height);
+    draw_switch(canvas, painter, switch, content.is_do_not_disturb);
+    if content.has_messages {
+        let color = if content.hovered == Some(Target::ClearNotifications) {
+            palette.control_hover
+        } else {
+            palette.control
+        };
+        canvas.fill_rounded(places.clear, places.clear.height / 2.0, color);
+        let style = normal.weight(Weight::Bold).align(Align::Center);
+        painter.text.draw(canvas, "Clear", places.clear, style);
+    }
 }
 
 struct SystemLayout {
@@ -365,6 +433,10 @@ impl Menus {
         let texture = self
             .calendar
             .get(content, |content| draw_calendar(content, &places, painter));
+        if content.has_messages {
+            scene.target(places.clear.translated(rect.x, rect.y), Target::ClearNotifications);
+        }
+        scene.target(places.do_not_disturb.translated(rect.x, rect.y), Target::DoNotDisturb);
         scene.picture(&texture, rect, 1.0);
         scene.target(places.previous.translated(rect.x, rect.y), Target::PreviousMonth);
         scene.target(places.next.translated(rect.x, rect.y), Target::NextMonth);

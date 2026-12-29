@@ -7,6 +7,7 @@ mod layout;
 mod lock_screen;
 mod login;
 mod menus;
+mod notifications;
 mod overview;
 mod painter;
 mod panel;

@@ -10,7 +10,7 @@ use rmutter::{
     Actor, Compositor, Insets, KeyPress, Keysym, MouseButton, Shell, ShellAction, Texture, TitleBar, WindowId,
 };
 use rtk::{Point, Rect, Size};
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use crate::{
     app_system::AppSystem,
@@ -19,10 +19,11 @@ use crate::{
     layout::{PANEL_HEIGHT, stage},
     lock_screen::{LockScreen, Surroundings},
     login::{LoginEvent, LoginWatch},
-    menus::{CalendarContent, Menu, Menus, SystemContent, power_items},
+    menus::{CalendarContent, Menu, Menus, SystemContent, message_area, power_items},
+    notifications::{self, Cards, CloseReason, DEFAULT_ACTION, ListView, NotificationEvent, NotificationServer, Tray},
     overview::{Overview, OverviewContext},
     painter::{Cached, Look, Painter},
-    panel::{Panel, PanelContent, clock_text},
+    panel::{Notice, Panel, PanelContent, clock_text},
     scene::Scene,
     session::{Ending, SessionLink},
     status::Status,
@@ -73,6 +74,10 @@ pub struct RnomeShell {
     unlocker: Option<Unlocker>,
     login: Option<LoginWatch>,
     session: Option<SessionLink>,
+    notices: Option<NotificationServer>,
+    tray: Tray,
+    cards: Cards,
+    list_view: ListView,
     /// A program to start with the desktop.
     program: Vec<String>,
     /// Any day of the month the calendar shows.
@@ -111,6 +116,10 @@ impl RnomeShell {
             unlocker: Unlocker::find(),
             login: None,
             session: None,
+            notices: None,
+            tray: Tray::new(),
+            cards: Cards::default(),
+            list_view: ListView::default(),
             program,
             month: ZonedDateTime::now().date(),
             status: Status::read(),
@@ -144,17 +153,29 @@ impl RnomeShell {
                 .map(Menu::button)
                 .or(is_overview.then_some(Target::Activities)),
             is_transparent: is_overview,
+            notice: self.notice(),
         };
         let mut front = Scene::default();
         let places = self.panel.paint(content, &mut self.painter, &mut front);
         let (look, hovered, width) = (self.painter.look, self.hovered, self.screen.width);
         match self.menu {
             Some(Menu::Calendar) => {
+                let area = message_area(places.clock, width);
+                let list = (&self.tray, &self.list_view);
+                self.cards
+                    .paint_list(list, &self.apps, (area, hovered), &mut self.painter, scene);
                 let content = CalendarContent {
                     look,
                     today: clock.date(),
                     month: self.month,
-                    hovered: hovered.filter(|target| matches!(target, Target::PreviousMonth | Target::NextMonth)),
+                    hovered: hovered.filter(|target| {
+                        matches!(
+                            target,
+                            Target::PreviousMonth | Target::NextMonth | Target::ClearNotifications
+                        )
+                    }),
+                    has_messages: !self.tray.notifications().is_empty(),
+                    is_do_not_disturb: self.tray.is_do_not_disturb,
                 };
                 self.menus
                     .paint_calendar(content, places.clock, width, &mut self.painter, scene);
@@ -212,7 +233,123 @@ impl RnomeShell {
         scene.picture(&texture, rect, 1.0);
     }
 
+    fn notice(&self) -> Notice {
+        if self.tray.is_do_not_disturb {
+            Notice::DoNotDisturb
+        } else if self.tray.has_unseen() {
+            Notice::Unseen
+        } else {
+            Notice::None
+        }
+    }
+
+    /// Takes in new messages and decides which one is on the screen.
+    fn follow_notifications(&mut self, compositor: &Compositor, now: Instant) {
+        while let Some(event) = self.notices.as_ref().and_then(NotificationServer::event) {
+            match event {
+                NotificationEvent::Shown(notification) => {
+                    for old in self.tray.add(*notification, now) {
+                        self.report_closed(old, CloseReason::Expired);
+                    }
+                }
+                NotificationEvent::ClosedByProgram(id) => self.close_notification(id, CloseReason::ClosedByProgram),
+            }
+        }
+        if self.menu == Some(Menu::Calendar) {
+            self.tray.list_seen();
+        }
+        let hovered = match self.hovered {
+            Some(Target::Notification(id) | Target::CloseNotification(id) | Target::NotificationAction { id, .. }) => {
+                Some(id)
+            }
+            _ => None,
+        };
+        let around = notifications::Surroundings {
+            hovered,
+            is_covered: self.menu.is_some() || self.dialog.is_some() || self.lock_screen.is_some(),
+            is_quiet: compositor.has_fullscreen_window(),
+        };
+        for id in self.tray.update(now, around) {
+            self.report_closed(id, CloseReason::Expired);
+        }
+        self.cards.keep(&self.tray);
+    }
+
+    fn report_closed(&self, id: u32, reason: CloseReason) {
+        if let Some(notices) = &self.notices {
+            notices.closed(id, reason);
+        }
+    }
+
+    fn close_notification(&mut self, id: u32, reason: CloseReason) {
+        if self.tray.remove(id) {
+            self.report_closed(id, reason);
+        }
+    }
+
+    fn clear_notifications(&mut self) {
+        let ids: Vec<u32> = self.tray.notifications().iter().map(|message| message.id).collect();
+        for id in ids {
+            self.close_notification(id, CloseReason::Dismissed);
+        }
+        self.list_view.reset();
+    }
+
+    /// Tells the program that the user reacted, and puts the message away.
+    fn react(&mut self, id: u32, key: &str) {
+        let Some(notification) = self.tray.find(id) else {
+            debug!(id, "The message is already gone");
+            return;
+        };
+        let is_resident = notification.is_resident;
+        if let Some(notices) = &self.notices {
+            notices.action_invoked(id, key);
+        }
+        if !is_resident {
+            self.close_notification(id, CloseReason::Dismissed);
+        }
+        self.menu = None;
+    }
+
+    /// Goes to what the message is about.
+    fn open_notification(&mut self, compositor: &mut Compositor, id: u32) {
+        let Some(notification) = self.tray.find(id) else {
+            return;
+        };
+        let has_action = notification.has_default_action();
+        let app = notification
+            .app_id
+            .as_deref()
+            .and_then(|app_id| self.apps.of_window(app_id));
+        match app {
+            Some(app) if has_action => {
+                if let Some(window) = self.last_window(compositor, app) {
+                    self.show_window(compositor, window);
+                }
+            }
+            Some(app) => self.open_from_dash(compositor, app),
+            None => {}
+        }
+        if has_action {
+            self.react(id, DEFAULT_ACTION);
+        } else {
+            self.close_notification(id, CloseReason::Dismissed);
+            self.menu = None;
+        }
+    }
+
+    fn press_notification_button(&mut self, id: u32, index: usize) {
+        let action = self
+            .tray
+            .find(id)
+            .and_then(|message| message.buttons().nth(index).cloned());
+        if let Some(action) = action {
+            self.react(id, &action.key);
+        }
+    }
+
     fn toggle_menu(&mut self, menu: Menu) {
+        self.list_view.reset();
         self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
         self.month = ZonedDateTime::now().date();
         self.is_power_open = false;
@@ -233,14 +370,18 @@ impl RnomeShell {
         self.overview.hide();
     }
 
-    /// Goes to the last used window of an application, or starts it.
-    fn open_from_dash(&mut self, compositor: &mut Compositor, app: usize) {
-        let window = compositor.recent_windows().into_iter().find(|id| {
+    /// Returns the window of an application that was used last.
+    fn last_window(&self, compositor: &Compositor, app: usize) -> Option<WindowId> {
+        compositor.recent_windows().into_iter().find(|id| {
             compositor
                 .window(*id)
                 .is_some_and(|window| self.apps.of_window(&window.app_id()) == Some(app))
-        });
-        match window {
+        })
+    }
+
+    /// Goes to the last used window of an application, or starts it.
+    fn open_from_dash(&mut self, compositor: &mut Compositor, app: usize) {
+        match self.last_window(compositor, app) {
             Some(id) => self.show_window(compositor, id),
             None => self.launch(compositor, app),
         }
@@ -268,6 +409,11 @@ impl RnomeShell {
                 }
             }
             Target::Leave(ending) => self.ask_to_leave(ending),
+            Target::Notification(id) => self.open_notification(compositor, id),
+            Target::CloseNotification(id) => self.close_notification(id, CloseReason::Dismissed),
+            Target::NotificationAction { id, index } => self.press_notification_button(id, index),
+            Target::ClearNotifications => self.clear_notifications(),
+            Target::DoNotDisturb => self.tray.is_do_not_disturb = !self.tray.is_do_not_disturb,
             Target::DialogCancel => self.dialog = None,
             Target::DialogConfirm => self.leave(compositor),
             Target::Window(id) => self.show_window(compositor, id),
@@ -358,11 +504,11 @@ impl RnomeShell {
     fn next_paint(&self, compositor: &Compositor, clock: &ZonedDateTime) -> Duration {
         let until_lock = LOCK_AFTER.saturating_sub(compositor.idle_time());
         let may_lock = self.role.owns_screen && self.lock_screen.is_none() && !until_lock.is_zero();
-        if may_lock {
-            until_next_minute(clock).min(until_lock)
-        } else {
-            until_next_minute(clock)
-        }
+        let until_banner_ends = self.tray.until_change(self.painted_at);
+        [may_lock.then_some(until_lock), until_banner_ends]
+            .into_iter()
+            .flatten()
+            .fold(until_next_minute(clock), Duration::min)
     }
 
     fn ask_to_leave(&mut self, ending: Ending) {
@@ -483,6 +629,10 @@ impl Shell for RnomeShell {
                 Err(error) => error!(%error, "Could not talk to the session"),
             }
         }
+        match NotificationServer::start(compositor.waker()) {
+            Ok(notices) => self.notices = Some(notices),
+            Err(error) => error!(%error, "Could not show notifications"),
+        }
         compositor.launch(&self.program);
     }
 
@@ -503,6 +653,7 @@ impl Shell for RnomeShell {
         self.title_bars.keep(|id| compositor.window(id).is_some());
         let was_locked = self.lock_screen.is_some();
         self.follow_lock(compositor);
+        self.follow_notifications(compositor, now);
         compositor.redraw_after(self.next_paint(compositor, &clock));
         if self.lock_screen.is_some() {
             if !was_locked {
@@ -524,6 +675,11 @@ impl Shell for RnomeShell {
         if self.overview.is_open() || !compositor.has_fullscreen_window() {
             self.paint_panel(compositor, &clock, &mut scene);
         }
+        if let Some(banner) = self.tray.banner(now) {
+            let place = (screen, self.hovered);
+            self.cards
+                .paint_banner(banner, &self.apps, place, &mut self.painter, &mut scene);
+        }
         self.paint_snap_preview(compositor, &mut scene);
         let mut context = OverviewContext {
             compositor,
@@ -544,7 +700,7 @@ impl Shell for RnomeShell {
 
     fn is_animating(&self) -> bool {
         // The time now would miss the last step of an animation that ended after the frame was painted.
-        self.overview.is_animating(self.painted_at)
+        self.overview.is_animating(self.painted_at) || self.tray.is_animating(self.painted_at)
     }
 
     fn has_keyboard(&self) -> bool {
@@ -570,21 +726,7 @@ impl Shell for RnomeShell {
         if is_pressed {
             self.pressed = target;
             // A click outside of a menu only closes it.
-            let is_in_menu = matches!(
-                target,
-                Some(
-                    Target::Surface
-                        | Target::PreviousMonth
-                        | Target::NextMonth
-                        | Target::DarkStyle
-                        | Target::PowerButton
-                        | Target::LockButton
-                        | Target::Suspend
-                        | Target::Leave(_)
-                        | Target::Clock
-                        | Target::SystemMenu
-                )
-            );
+            let is_in_menu = target.is_some_and(Target::is_in_menu);
             if self.menu.is_some() && !is_in_menu {
                 self.menu = None;
                 self.pressed = None;
@@ -611,6 +753,10 @@ impl Shell for RnomeShell {
         self.scroll_rest += notches;
         if self.scroll_rest.abs() >= 1.0 && self.overview.is_open() && !self.overview.is_searching() {
             self.step_view(compositor, self.scroll_rest > 0.0);
+            self.scroll_rest = 0.0;
+        } else if self.scroll_rest.abs() >= 1.0 && self.menu == Some(Menu::Calendar) {
+            let count = self.tray.notifications().len();
+            self.list_view.scroll(self.scroll_rest > 0.0, count);
             self.scroll_rest = 0.0;
         }
         true
