@@ -1,6 +1,9 @@
 //! The wallpaper and what is behind the overview.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use rmutter::Texture;
 use rtk::Pixmap;
@@ -17,6 +20,8 @@ pub struct Background {
     picture: Option<Pixmap>,
     file: Option<PathBuf>,
     square: Cached<(Look, Size)>,
+    /// The picture on each of the other screens, by where they start.
+    elsewhere: HashMap<(i32, i32), Cached<(Look, Size)>>,
     rounded: Cached<(Look, Size)>,
     backdrop: Cached<Look>,
     shade: Cached<Look>,
@@ -38,6 +43,7 @@ impl Background {
             picture: file.and_then(load_bitmap),
             file: file.map(Path::to_owned),
             square: Cached::default(),
+            elsewhere: HashMap::new(),
             rounded: Cached::default(),
             backdrop: Cached::default(),
             shade: Cached::default(),
@@ -57,19 +63,17 @@ impl Background {
         } else {
             (&mut self.square, 0.0)
         };
-        let picture = &self.picture;
-        cache.get((painter.look, screen), |_| {
-            let mut canvas = painter.canvas(screen);
-            match picture {
-                Some(picture) => {
-                    let size = Size::new(picture.width() as f32, picture.height() as f32);
-                    canvas.draw_picture(picture, covering(size, screen));
-                }
-                None => canvas.fill(Rect::from_size(screen), DESKTOP_COLOR),
-            }
-            canvas.clip_corners(radius);
-            Texture::new(&canvas)
-        })
+        let picture = self.picture.as_ref();
+        cache.get((painter.look, screen), |_| draw(picture, screen, radius, painter))
+    }
+
+    /// Returns the picture for a screen without the panel.
+    pub fn wallpaper_elsewhere(&mut self, start: (i32, i32), screen: Size, painter: &Painter) -> Texture {
+        let picture = self.picture.as_ref();
+        self.elsewhere
+            .entry(start)
+            .or_default()
+            .get((painter.look, screen), |_| draw(picture, screen, 0.0, painter))
     }
 
     pub fn backdrop(&mut self, painter: &Painter) -> Texture {
@@ -80,6 +84,19 @@ impl Background {
     pub fn shade(&mut self, painter: &Painter) -> Texture {
         self.shade.get(painter.look, |_| plain(Color::BLACK, painter))
     }
+}
+
+fn draw(picture: Option<&Pixmap>, screen: Size, radius: f32, painter: &Painter) -> Texture {
+    let mut canvas = painter.canvas(screen);
+    match picture {
+        Some(picture) => {
+            let size = Size::new(picture.width() as f32, picture.height() as f32);
+            canvas.draw_picture(picture, covering(size, screen));
+        }
+        None => canvas.fill(Rect::from_size(screen), DESKTOP_COLOR),
+    }
+    canvas.clip_corners(radius);
+    Texture::new(&canvas)
 }
 
 /// Draws a small picture of one color, to be stretched over an area.

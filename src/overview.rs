@@ -13,7 +13,7 @@ use crate::{
     app_system::AppSystem,
     app_system::SETTINGS_APP,
     background::Background,
-    layout::{Grid, OverviewLayout, stage},
+    layout::{Grid, OverviewLayout, stage, to_rect},
     painter::{Cached, Look, Painter, TEXT_SIZE},
     scene::Scene,
     targets::Target,
@@ -256,6 +256,8 @@ impl Overview {
             .compositor
             .windows()
             .filter(|window| window.workspace() == workspace)
+            // A window on another screen may still reach into this one, but has no preview here.
+            .filter(|window| stage == stage::DESKTOP || context.compositor.is_on_main_screen(window))
             .filter(|window| stage > stage::DESKTOP || !window.is_minimized())
             .map(|window| (window.id(), to_rect(window.frame()), window.app_id(), window.title()))
             .collect();
@@ -487,15 +489,6 @@ impl Overview {
         }
         scene.target(rect, Target::Surface);
     }
-}
-
-fn to_rect(frame: rmutter::Rectangle<i32, rmutter::Logical>) -> Rect {
-    Rect::new(
-        frame.loc.x as f32,
-        frame.loc.y as f32,
-        frame.size.w as f32,
-        frame.size.h as f32,
-    )
 }
 
 fn app_grid(screen: Size) -> Grid {

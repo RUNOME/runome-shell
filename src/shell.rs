@@ -8,8 +8,8 @@ use std::{
 use jiff::{ToSpan, ZonedDateTime, civil::Date};
 use rlibadwaita::ColorScheme;
 use rmutter::{
-    Actor, Compositor, Insets, KeyPress, Keysym, MediaKey, MouseButton, Picture, PicturePart, Preferences, Shell,
-    ShellAction, Texture, TitleBar, WindowId,
+    Actor, Compositor, Insets, KeyPress, Keysym, Logical, MediaKey, MouseButton, Picture, PicturePart, Preferences,
+    Rectangle, Shell, ShellAction, Texture, TitleBar, WindowId,
 };
 use rnome_settings_daemon::{
     Settings,
@@ -24,7 +24,7 @@ use crate::{
     background::Background,
     devices::{Devices, players::PlayerCommand},
     end_dialog::{EndDialog, EndDialogPicture},
-    layout::{PANEL_HEIGHT, stage},
+    layout::{PANEL_HEIGHT, stage, to_rect},
     level_popup::{LevelContent, LevelPopup},
     lock_screen::{LockScreen, Surroundings},
     login::{LoginEvent, LoginWatch},
@@ -45,6 +45,8 @@ use crate::{
     until_next_minute,
 };
 
+/// Where the main screen starts.
+const MAIN_SCREEN: (f64, f64) = (0.0, 0.0);
 /// How often the battery and network are read.
 const STATUS_INTERVAL: Duration = Duration::from_secs(10);
 /// How much one press of a key changes the volume or brightness.
@@ -91,6 +93,8 @@ pub struct RnomeShell {
     /// The area of the picture that is being taken.
     picture_area: Option<Rect>,
     picture_saver: Saver,
+    /// Where the pointer was last seen.
+    pointer: Point,
     /// Whether the computer sleeps already because nobody used it.
     has_suspended: bool,
     /// Whether a wallpaper was given at the start, which wins over the setting.
@@ -159,6 +163,7 @@ impl RnomeShell {
             chooser_picture: ChooserPicture::default(),
             picture_area: None,
             picture_saver: Saver::new(),
+            pointer: Point::default(),
             has_suspended: false,
             has_own_wallpaper: wallpaper.is_some(),
             lock_screen: None,
@@ -357,6 +362,11 @@ impl RnomeShell {
         compositor.set_preferences(preferences(settings));
     }
 
+    /// Returns whether a position is on a screen without the panel.
+    fn is_elsewhere(&self, position: Point) -> bool {
+        !Rect::from_size(self.screen).contains(position)
+    }
+
     fn start_picture(&mut self, compositor: &mut Compositor, part: PicturePart) {
         if self.lock_screen.is_some() {
             return;
@@ -369,25 +379,19 @@ impl RnomeShell {
             PicturePart::Screen => self.picture_area = None,
             PicturePart::ActiveWindow => {
                 let window = compositor.focused_window().and_then(|id| compositor.window(id));
-                self.picture_area = window.map(|managed| {
-                    let frame = managed.frame();
-                    Rect::new(
-                        frame.loc.x as f32,
-                        frame.loc.y as f32,
-                        frame.size.w as f32,
-                        frame.size.h as f32,
-                    )
-                });
+                self.picture_area = window.map(|managed| to_rect(managed.frame()));
             }
         }
-        compositor.take_picture();
+        // The middle of a window decides which screen it is on.
+        let position = self.picture_area.map_or(self.pointer, |area| area.center());
+        compositor.take_picture((f64::from(position.x), f64::from(position.y)).into());
     }
 
     /// Takes a picture of the chosen area, without the question itself.
     fn take_chosen_picture(&mut self, compositor: &mut Compositor) {
         if let Some(chooser) = self.picture_chooser.take() {
             self.picture_area = chooser.area();
-            compositor.take_picture();
+            compositor.take_picture(MAIN_SCREEN.into());
         }
     }
 
@@ -527,13 +531,7 @@ impl RnomeShell {
         let Some(area) = compositor.snap_preview() else {
             return;
         };
-        let rect = Rect::new(
-            area.loc.x as f32,
-            area.loc.y as f32,
-            area.size.w as f32,
-            area.size.h as f32,
-        )
-        .inset(MARGIN);
+        let rect = to_rect(area).inset(MARGIN);
         let painter = &self.painter;
         let texture = self.snap_preview.get((painter.look, rect.size()), |(_, size)| {
             let color = painter.dark_palette().text;
@@ -1035,6 +1033,30 @@ impl Shell for RnomeShell {
         scene.actors
     }
 
+    fn paint_other_screen(
+        &mut self,
+        compositor: &mut Compositor,
+        area: Rectangle<i32, Logical>,
+        scale: f32,
+    ) -> Vec<Actor> {
+        self.painter.look.scale = scale;
+        let mut scene = Scene::default();
+        let screen = to_rect(area);
+        if self.lock_screen.is_some() {
+            let shade = self.background.shade(&self.painter);
+            scene.picture(&shade, screen, 1.0);
+            return scene.actors;
+        }
+        self.paint_snap_preview(compositor, &mut scene);
+        for window in compositor.windows_in(area).rev() {
+            scene.window(window.id(), to_rect(window.frame()));
+        }
+        let start = (area.loc.x, area.loc.y);
+        let wallpaper = self.background.wallpaper_elsewhere(start, screen.size(), &self.painter);
+        scene.picture(&wallpaper, screen, 1.0);
+        scene.actors
+    }
+
     fn title_bar(&mut self, title_bar: TitleBar, scale: f32) -> Texture {
         self.painter.look.scale = scale;
         self.title_bars.picture(title_bar, &mut self.painter)
@@ -1053,12 +1075,17 @@ impl Shell for RnomeShell {
     }
 
     fn pointer_moved(&mut self, _compositor: &mut Compositor, position: Point) -> bool {
+        self.pointer = position;
         if self.lock_screen.is_some() {
             return true;
         }
         if let Some(chooser) = &mut self.picture_chooser {
             chooser.drag(position);
             return true;
+        }
+        if self.is_elsewhere(position) {
+            self.hovered = None;
+            return self.dialog.is_some();
         }
         if let Some(Target::Slider(slider)) = self.pressed {
             self.drag_slider(slider, position);
@@ -1082,6 +1109,13 @@ impl Shell for RnomeShell {
                 (_, false) => {}
             }
             return true;
+        }
+        if self.is_elsewhere(position) && self.dialog.is_none() {
+            // Going on with a window on another screen ends what the main one asks for.
+            self.pressed = None;
+            self.menu = None;
+            self.overview.hide();
+            return false;
         }
         let target = self.targets.at(position);
         let is_ours = target.is_some() || self.has_keyboard();
@@ -1199,9 +1233,8 @@ impl Shell for RnomeShell {
     }
 
     fn picture_taken(&mut self, compositor: &mut Compositor, picture: Picture) {
-        let scale = self.painter.look.scale;
         self.picture_saver
-            .save(picture, self.picture_area.take(), scale, compositor.waker());
+            .save(picture, self.picture_area.take(), compositor.waker());
     }
 }
 

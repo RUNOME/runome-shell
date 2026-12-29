@@ -32,6 +32,16 @@ pub struct OverviewLayout {
     small: Rect,
 }
 
+/// Returns an area of the desktop in the units the shell draws in.
+pub fn to_rect(frame: rmutter::Rectangle<i32, rmutter::Logical>) -> Rect {
+    Rect::new(
+        frame.loc.x as f32,
+        frame.loc.y as f32,
+        frame.size.w as f32,
+        frame.size.h as f32,
+    )
+}
+
 /// Fits the shape of the screen into an area.
 fn fitted(screen: Size, area: Rect) -> Rect {
     let factor = (area.width / screen.width).min(area.height / screen.height);

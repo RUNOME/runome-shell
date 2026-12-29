@@ -159,11 +159,13 @@ pub struct Saver {
     sender: Sender<io::Result<Saved>>,
 }
 
-/// Keeps the part of a picture inside of an area, given in the units the desktop is drawn in.
-fn cut(picture: Picture, area: Option<Rect>, scale: f32) -> Picture {
+/// Keeps the part of a picture inside of an area of the desktop.
+fn cut(picture: Picture, area: Option<Rect>) -> Picture {
     let Some(area) = area else {
         return picture;
     };
+    let scale = picture.scale as f32;
+    let area = area.translated(-picture.area.loc.x as f32, -picture.area.loc.y as f32);
     let limited = |value: f32, most: u32| ((value * scale).round().max(0.0) as u32).min(most);
     let (left, right) = (
         limited(area.x, picture.width_px),
@@ -183,6 +185,8 @@ fn cut(picture: Picture, area: Option<Rect>, scale: f32) -> Picture {
     Picture {
         width_px: right - left,
         height_px: bottom - top,
+        area: picture.area,
+        scale: picture.scale,
         pixels_rgba: rows.flat_map(|row| &row[columns.clone()]).copied().collect(),
     }
 }
@@ -206,8 +210,8 @@ fn pictures_folder() -> io::Result<PathBuf> {
     })
 }
 
-fn save(picture: Picture, area: Option<Rect>, scale: f32) -> io::Result<Saved> {
-    let mut picture = cut(picture, area, scale);
+fn save(picture: Picture, area: Option<Rect>) -> io::Result<Saved> {
+    let mut picture = cut(picture, area);
     // The desktop has nothing behind it, so no part of the picture is see-through.
     for [_, _, _, opacity] in picture.pixels_rgba.as_chunks_mut::<PIXEL_BYTES>().0 {
         *opacity = u8::MAX;
@@ -238,10 +242,10 @@ impl Saver {
         Self { results, sender }
     }
 
-    pub fn save(&self, picture: Picture, area: Option<Rect>, scale: f32, waker: Waker) {
+    pub fn save(&self, picture: Picture, area: Option<Rect>, waker: Waker) {
         let sender = self.sender.clone();
         let started = thread::Builder::new().name("screenshot".to_owned()).spawn(move || {
-            if sender.send(save(picture, area, scale)).is_ok() {
+            if sender.send(save(picture, area)).is_ok() {
                 waker.wake();
             }
         });
@@ -291,11 +295,18 @@ pub fn notification(result: &mut io::Result<Saved>) -> Notification {
 
 #[cfg(test)]
 mod tests {
+    use rmutter::Rectangle;
+
     use super::*;
 
-    fn numbered(width_px: u32, height_px: u32) -> Picture {
+    /// Where the screen of the test pictures starts.
+    const START: f32 = 100.0;
+
+    fn numbered(width_px: u32, height_px: u32, scale: f64) -> Picture {
         let count = (width_px * height_px) as u8;
         Picture {
+            area: Rectangle::new((START as i32, 0).into(), Default::default()),
+            scale,
             width_px,
             height_px,
             pixels_rgba: (0..count).flat_map(|number| [number; 4]).collect(),
@@ -304,17 +315,17 @@ mod tests {
 
     #[test]
     fn an_area_is_cut_out_in_real_pixels() {
-        let part = cut(numbered(6, 4), Some(Rect::new(0.5, 1.0, 1.0, 0.5)), 2.0);
+        let part = cut(numbered(6, 4, 2.0), Some(Rect::new(START + 0.5, 1.0, 1.0, 0.5)));
         assert_eq!((part.width_px, part.height_px), (2, 1));
         assert_eq!(part.pixels_rgba, [[13; 4], [14; 4]].concat());
     }
 
     #[test]
     fn areas_beyond_the_screen_are_limited() {
-        let part = cut(numbered(4, 4), Some(Rect::new(-5.0, 2.0, 100.0, 100.0)), 1.0);
+        let part = cut(numbered(4, 4, 1.0), Some(Rect::new(START - 5.0, 2.0, 100.0, 100.0)));
         assert_eq!((part.width_px, part.height_px), (4, 2));
-        let nothing = cut(numbered(4, 4), Some(Rect::new(9.0, 9.0, 1.0, 1.0)), 1.0);
-        assert_eq!(nothing, numbered(4, 4));
+        let nothing = cut(numbered(4, 4, 1.0), Some(Rect::new(START + 9.0, 9.0, 1.0, 1.0)));
+        assert_eq!(nothing, numbered(4, 4, 1.0));
     }
 
     #[test]
