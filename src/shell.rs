@@ -17,7 +17,10 @@ use rnome_settings_daemon::{
     client::{SettingsLink, bluetooth::BluetoothRequest},
     settings::{MAX_POINTER_SPEED, layout_parts},
 };
-use rtk::{Point, Rect, Size, apps::AppSystem};
+use rtk::{
+    Point, Rect, Size,
+    apps::{App, AppSystem},
+};
 use tracing::{debug, error, warn};
 
 use crate::{
@@ -125,6 +128,19 @@ pub struct RnomeShell {
     painted_at: Instant,
 }
 
+/// Returns the command of the chosen input method, or nothing when it is not installed.
+fn input_method_command(id: &str) -> Vec<String> {
+    if id.is_empty() {
+        return Vec::new();
+    }
+    let installed = AppSystem::load_all();
+    let chosen = installed.apps().iter().find(|app| app.id == id && app.is_input_method);
+    if chosen.is_none() {
+        warn!(id, "The chosen input method is not installed");
+    }
+    chosen.map(App::command).unwrap_or_default()
+}
+
 /// Returns what the compositor needs to know of the settings.
 fn preferences(settings: &Settings) -> Preferences {
     let (layout, variant) = layout_parts(&settings.keyboard_layout).unwrap_or_default();
@@ -134,6 +150,7 @@ fn preferences(settings: &Settings) -> Preferences {
         has_natural_scrolling: settings.has_natural_scrolling,
         has_tap_to_click: settings.has_tap_to_click,
         keyboard_layout: (layout.to_owned(), variant.to_owned()),
+        input_method: input_method_command(&settings.input_method),
     }
 }
 
