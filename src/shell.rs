@@ -1,0 +1,431 @@
+//! Puts the parts of the desktop together and reacts to the user.
+
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use jiff::{ToSpan, ZonedDateTime, civil::Date};
+use rmutter::{Actor, Compositor, Insets, KeyPress, Keysym, MouseButton, Shell, ShellAction, Texture, WindowId};
+use rtk::{Point, Rect, Size};
+
+use crate::{
+    app_system::AppSystem,
+    background::Background,
+    layout::{PANEL_HEIGHT, stage},
+    menus::{CalendarContent, Menu, Menus, SystemContent},
+    overview::{Overview, OverviewContext},
+    painter::{Cached, Look, Painter},
+    panel::{Panel, PanelContent, clock_text},
+    scene::Scene,
+    status::Status,
+    switcher::{Switcher, SwitcherItem},
+    targets::{Target, Targets},
+};
+
+/// How often the battery and network are read.
+const STATUS_INTERVAL: Duration = Duration::from_secs(10);
+const SECONDS_PER_MINUTE: u64 = 60;
+
+pub struct RnomeShell {
+    painter: Painter,
+    apps: AppSystem,
+    background: Background,
+    panel: Panel,
+    menus: Menus,
+    overview: Overview,
+    switcher: Switcher,
+    snap_preview: Cached<(Look, Size)>,
+    targets: Targets,
+    hovered: Option<Target>,
+    pressed: Option<Target>,
+    menu: Option<Menu>,
+    /// Any day of the month the calendar shows.
+    month: Date,
+    status: Status,
+    status_read: Instant,
+    screen: Size,
+    /// Wheel movement that did not add up to a notch yet.
+    scroll_rest: f64,
+}
+
+impl RnomeShell {
+    pub fn new(wallpaper: Option<&Path>) -> Self {
+        Self {
+            painter: Painter::new(),
+            apps: AppSystem::load(),
+            background: Background::new(wallpaper),
+            panel: Panel::default(),
+            menus: Menus::default(),
+            overview: Overview::new(),
+            switcher: Switcher::default(),
+            snap_preview: Cached::default(),
+            targets: Targets::default(),
+            hovered: None,
+            pressed: None,
+            menu: None,
+            month: ZonedDateTime::now().date(),
+            status: Status::read(),
+            status_read: Instant::now(),
+            screen: Size::default(),
+            scroll_rest: 0.0,
+        }
+    }
+
+    fn refresh_status(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.status_read) >= STATUS_INTERVAL {
+            self.status = Status::read();
+            self.status_read = now;
+        }
+    }
+
+    fn paint_panel(&mut self, compositor: &Compositor, clock: &ZonedDateTime, scene: &mut Scene) {
+        let is_panel_target =
+            |target: &Target| matches!(target, Target::Activities | Target::Clock | Target::SystemMenu);
+        let is_overview = self.overview.is_open();
+        let content = PanelContent {
+            look: self.painter.look,
+            width: self.screen.width,
+            clock: clock_text(clock),
+            status: self.status,
+            workspace_count: compositor.workspaces().count(),
+            active_workspace: compositor.workspaces().active(),
+            hovered: self.hovered.filter(is_panel_target),
+            open: self
+                .menu
+                .map(Menu::button)
+                .or(is_overview.then_some(Target::Activities)),
+            is_transparent: is_overview,
+        };
+        let mut front = Scene::default();
+        let places = self.panel.paint(content, &mut self.painter, &mut front);
+        let (look, hovered, width) = (self.painter.look, self.hovered, self.screen.width);
+        match self.menu {
+            Some(Menu::Calendar) => {
+                let content = CalendarContent {
+                    look,
+                    today: clock.date(),
+                    month: self.month,
+                    hovered: hovered.filter(|target| matches!(target, Target::PreviousMonth | Target::NextMonth)),
+                };
+                self.menus
+                    .paint_calendar(content, places.clock, width, &mut self.painter, scene);
+            }
+            Some(Menu::System) => {
+                let content = SystemContent {
+                    look,
+                    status: self.status,
+                    hovered: hovered.filter(|target| *target == Target::LogOut),
+                };
+                self.menus
+                    .paint_system(content, places.system, width, &mut self.painter, scene);
+            }
+            None => {}
+        }
+        scene.append(front);
+    }
+
+    /// Shows where a dragged window would land.
+    fn paint_snap_preview(&mut self, compositor: &Compositor, scene: &mut Scene) {
+        const MARGIN: f32 = 6.0;
+        const RADIUS: f32 = 16.0;
+        const FILL_OPACITY: f32 = 0.2;
+        const BORDER_OPACITY: f32 = 0.5;
+        let Some(area) = compositor.snap_preview() else {
+            return;
+        };
+        let rect = Rect::new(
+            area.loc.x as f32,
+            area.loc.y as f32,
+            area.size.w as f32,
+            area.size.h as f32,
+        )
+        .inset(MARGIN);
+        let painter = &self.painter;
+        let texture = self.snap_preview.get((painter.look, rect.size()), |(_, size)| {
+            let color = painter.dark_palette().text;
+            let mut canvas = painter.canvas(*size);
+            let whole = Rect::from_size(*size);
+            canvas.fill_rounded(whole, RADIUS, color.with_opacity(FILL_OPACITY));
+            canvas.stroke_rounded(whole, RADIUS, 1.0, color.with_opacity(BORDER_OPACITY));
+            Texture::new(&canvas)
+        });
+        scene.picture(&texture, rect, 1.0);
+    }
+
+    fn toggle_menu(&mut self, menu: Menu) {
+        self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
+        self.month = ZonedDateTime::now().date();
+    }
+
+    fn toggle_overview(&mut self, target: f32) {
+        self.menu = None;
+        let is_there = if target >= stage::APPS {
+            self.overview.is_grid_open()
+        } else {
+            self.overview.is_open()
+        };
+        self.overview.show(if is_there { stage::DESKTOP } else { target });
+    }
+
+    fn launch(&mut self, compositor: &mut Compositor, app: usize) {
+        compositor.launch(&self.apps.apps()[app].command);
+        self.overview.hide();
+    }
+
+    /// Goes to the last used window of an application, or starts it.
+    fn open_from_dash(&mut self, compositor: &mut Compositor, app: usize) {
+        let window = compositor.recent_windows().into_iter().find(|id| {
+            compositor
+                .window(*id)
+                .is_some_and(|window| self.apps.of_window(&window.app_id()) == Some(app))
+        });
+        match window {
+            Some(id) => self.show_window(compositor, id),
+            None => self.launch(compositor, app),
+        }
+    }
+
+    fn show_window(&mut self, compositor: &mut Compositor, id: WindowId) {
+        compositor.activate_window(id);
+        self.overview.hide();
+    }
+
+    fn clicked(&mut self, compositor: &mut Compositor, target: Target) {
+        match target {
+            Target::Activities => self.toggle_overview(stage::WINDOWS),
+            Target::Clock => self.toggle_menu(Menu::Calendar),
+            Target::SystemMenu => self.toggle_menu(Menu::System),
+            Target::PreviousMonth => self.month = self.month.first_of_month().saturating_sub(1.month()),
+            Target::NextMonth => self.month = self.month.first_of_month().saturating_add(1.month()),
+            Target::DarkStyle => self.painter.look.scheme = self.painter.look.scheme.toggled(),
+            Target::LogOut => compositor.quit(),
+            Target::Window(id) => self.show_window(compositor, id),
+            Target::CloseWindow(id) => compositor.close_window(id),
+            Target::Workspace(index) => {
+                if compositor.workspaces().active() == index {
+                    self.overview.hide();
+                } else {
+                    compositor.activate_workspace(index);
+                }
+            }
+            Target::DashApp(app) => self.open_from_dash(compositor, app),
+            Target::ShowApps if self.overview.is_grid_open() => self.overview.show(stage::WINDOWS),
+            Target::ShowApps => self.overview.show(stage::APPS),
+            Target::App(app) => self.launch(compositor, app),
+            Target::GridPage(page) => self.overview.show_page(page),
+            Target::Surface | Target::Search => {}
+        }
+    }
+
+    /// Lists running applications by when they were last used.
+    fn switcher_items(&self, compositor: &Compositor) -> Vec<SwitcherItem> {
+        let mut seen = Vec::new();
+        let mut items = Vec::new();
+        for id in compositor.recent_windows() {
+            let Some(window) = compositor.window(id) else {
+                continue;
+            };
+            let app_id = window.app_id();
+            if seen.contains(&app_id) {
+                continue;
+            }
+            let app = self.apps.of_window(&app_id).map(|index| &self.apps.apps()[index]);
+            items.push(SwitcherItem {
+                window: id,
+                name: app.map_or_else(|| window.title(), |app| app.name.clone()),
+                icon: app.map_or_else(|| app_id.clone(), |app| app.icon.clone()),
+            });
+            seen.push(app_id);
+        }
+        items
+    }
+
+    fn overview_key(&mut self, compositor: &mut Compositor, press: KeyPress) {
+        match press.key {
+            Keysym::Escape if self.overview.is_searching() => self.overview.query.clear(),
+            Keysym::Escape if self.overview.is_grid_open() => self.overview.show(stage::WINDOWS),
+            Keysym::Escape => self.overview.hide(),
+            Keysym::BackSpace => self.overview.erase_character(),
+            Keysym::Return | Keysym::KP_Enter => {
+                let found = self.apps.search(&self.overview.query);
+                if let Some(app) = found.get(self.overview.selected_result) {
+                    self.launch(compositor, *app);
+                }
+            }
+            Keysym::Left | Keysym::Right => self.arrow_pressed(compositor, press.key == Keysym::Right),
+            _ => {
+                if let Some(character) = press.character {
+                    self.overview.type_character(character);
+                }
+            }
+        }
+    }
+
+    fn arrow_pressed(&mut self, compositor: &mut Compositor, is_forward: bool) {
+        if self.overview.is_searching() {
+            let last = self.apps.search(&self.overview.query).len().saturating_sub(1);
+            let current = self.overview.selected_result;
+            self.overview.selected_result = if is_forward {
+                (current + 1).min(last)
+            } else {
+                current.saturating_sub(1)
+            };
+        } else {
+            self.step_view(compositor, is_forward);
+        }
+    }
+
+    /// Goes to the next page of applications or the next workspace, whichever is in view.
+    fn step_view(&mut self, compositor: &mut Compositor, is_forward: bool) {
+        if self.overview.is_grid_open() {
+            let count = self.apps.apps().len();
+            self.overview.step_page(is_forward, self.screen, count);
+            return;
+        }
+        let active = compositor.workspaces().active();
+        let index = if is_forward {
+            active + 1
+        } else {
+            active.saturating_sub(1)
+        };
+        compositor.activate_workspace(index);
+    }
+}
+
+/// Returns the time until the clock shows something else.
+fn until_next_minute(now: &ZonedDateTime) -> Duration {
+    let second = u64::try_from(now.second()).unwrap_or_default();
+    Duration::from_secs(SECONDS_PER_MINUTE.saturating_sub(second).max(1))
+}
+
+impl Shell for RnomeShell {
+    fn insets(&self) -> Insets {
+        Insets {
+            top: PANEL_HEIGHT as i32,
+            bottom: 0,
+        }
+    }
+
+    fn paint(&mut self, compositor: &mut Compositor, screen: Size, scale: f32) -> Vec<Actor> {
+        let now = Instant::now();
+        let clock = ZonedDateTime::now();
+        self.screen = screen;
+        self.painter.look.scale = scale;
+        self.refresh_status(now);
+        let mut scene = Scene::default();
+        self.switcher.paint(screen, &mut self.painter, &mut scene);
+        if self.overview.is_open() || !compositor.has_fullscreen_window() {
+            self.paint_panel(compositor, &clock, &mut scene);
+        }
+        self.paint_snap_preview(compositor, &mut scene);
+        let mut context = OverviewContext {
+            compositor,
+            apps: &self.apps,
+            background: &mut self.background,
+            hovered: self.hovered,
+            now,
+        };
+        self.overview.paint(screen, &mut context, &mut self.painter, &mut scene);
+        self.targets = scene.targets;
+        compositor.redraw_after(until_next_minute(&clock));
+        scene.actors
+    }
+
+    fn is_animating(&self) -> bool {
+        self.overview.is_animating(Instant::now())
+    }
+
+    fn has_keyboard(&self) -> bool {
+        self.overview.is_open() || self.menu.is_some() || self.switcher.is_open()
+    }
+
+    fn pointer_moved(&mut self, _compositor: &mut Compositor, position: Point) -> bool {
+        self.hovered = self.targets.at(position);
+        self.hovered.is_some() || self.has_keyboard()
+    }
+
+    fn button(&mut self, compositor: &mut Compositor, position: Point, button: MouseButton, is_pressed: bool) -> bool {
+        let target = self.targets.at(position);
+        let is_ours = target.is_some() || self.has_keyboard();
+        if is_pressed {
+            self.pressed = target;
+            // A click outside of a menu only closes it.
+            let is_in_menu = matches!(
+                target,
+                Some(
+                    Target::Surface
+                        | Target::PreviousMonth
+                        | Target::NextMonth
+                        | Target::DarkStyle
+                        | Target::LogOut
+                        | Target::Clock
+                        | Target::SystemMenu
+                )
+            );
+            if self.menu.is_some() && !is_in_menu {
+                self.menu = None;
+                self.pressed = None;
+            }
+            return is_ours;
+        }
+        if let Some(target) = self.pressed.take()
+            && Some(target) == self.targets.at(position)
+        {
+            match (button, target) {
+                (MouseButton::Left, target) => self.clicked(compositor, target),
+                (MouseButton::Middle, Target::DashApp(app)) => self.launch(compositor, app),
+                (MouseButton::Middle, Target::Window(id)) => compositor.close_window(id),
+                _ => {}
+            }
+        }
+        is_ours
+    }
+
+    fn scrolled(&mut self, compositor: &mut Compositor, _position: Point, notches: f64) -> bool {
+        if !self.has_keyboard() {
+            return false;
+        }
+        self.scroll_rest += notches;
+        if self.scroll_rest.abs() >= 1.0 && self.overview.is_open() && !self.overview.is_searching() {
+            self.step_view(compositor, self.scroll_rest > 0.0);
+            self.scroll_rest = 0.0;
+        }
+        true
+    }
+
+    fn key(&mut self, compositor: &mut Compositor, press: KeyPress) {
+        if self.switcher.is_open() {
+            if press.key == Keysym::Escape {
+                self.switcher.finish();
+            }
+        } else if self.menu.is_some() {
+            if press.key == Keysym::Escape {
+                self.menu = None;
+            }
+        } else if self.overview.is_open() {
+            self.overview_key(compositor, press);
+        }
+    }
+
+    fn action(&mut self, compositor: &mut Compositor, action: ShellAction) {
+        match action {
+            ShellAction::ToggleOverview => self.toggle_overview(stage::WINDOWS),
+            ShellAction::ToggleAppGrid => self.toggle_overview(stage::APPS),
+            ShellAction::SwitchWindows { is_backward } if self.switcher.is_open() => self.switcher.step(is_backward),
+            ShellAction::SwitchWindows { is_backward } => {
+                self.menu = None;
+                let items = self.switcher_items(compositor);
+                self.switcher.open(items, is_backward);
+            }
+            ShellAction::FinishSwitch => {
+                if let Some(id) = self.switcher.finish() {
+                    self.show_window(compositor, id);
+                }
+            }
+            ShellAction::WorkspaceChanged => {
+                self.overview.scroll_to_workspace(compositor.workspaces().active());
+            }
+        }
+    }
+}

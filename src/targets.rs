@@ -1,0 +1,68 @@
+//! Parts of the desktop that react to the pointer.
+
+use rmutter::WindowId;
+use rtk::{Point, Rect};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The workspace dots at the left of the panel.
+    Activities,
+    Clock,
+    SystemMenu,
+    /// Free space on the panel or a menu.
+    Surface,
+    PreviousMonth,
+    NextMonth,
+    DarkStyle,
+    LogOut,
+    Search,
+    Window(WindowId),
+    CloseWindow(WindowId),
+    Workspace(usize),
+    /// An application in the dash, which goes to its open window first.
+    DashApp(usize),
+    ShowApps,
+    /// An application in the grid or the search results.
+    App(usize),
+    GridPage(usize),
+}
+
+/// Remembers where the parts were drawn last, front to back.
+#[derive(Default)]
+pub struct Targets {
+    areas: Vec<(Rect, Target)>,
+}
+
+impl Targets {
+    /// Puts other parts behind the ones here.
+    pub fn append(&mut self, mut other: Targets) {
+        self.areas.append(&mut other.areas);
+    }
+
+    /// Adds a part behind the ones added before.
+    pub fn add(&mut self, rect: Rect, target: Target) {
+        self.areas.push((rect, target));
+    }
+
+    pub fn at(&self, position: Point) -> Option<Target> {
+        self.areas
+            .iter()
+            .find(|(rect, _)| rect.contains(position))
+            .map(|(_, target)| *target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_front_part_wins() {
+        let mut targets = Targets::default();
+        targets.add(Rect::new(10.0, 10.0, 10.0, 10.0), Target::LogOut);
+        targets.add(Rect::new(0.0, 0.0, 100.0, 100.0), Target::Surface);
+        assert_eq!(targets.at(Point::new(15.0, 15.0)), Some(Target::LogOut));
+        assert_eq!(targets.at(Point::new(50.0, 50.0)), Some(Target::Surface));
+        assert_eq!(targets.at(Point::new(200.0, 0.0)), None);
+    }
+}
