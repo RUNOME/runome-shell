@@ -4,7 +4,7 @@ use rdm::messages::{Account, Desktop, FromGreeter, ToGreeter};
 use rmutter::{KeyPress, Keysym};
 use zeroize::Zeroizing;
 
-use crate::prompt::{Entered, MAX_CHARACTERS};
+use crate::{prompt::Entered, typing};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stage {
@@ -36,11 +36,6 @@ pub struct Conversation {
     has_answered: bool,
 }
 
-/// Reserves all the room at once, so no copies of a password stay behind in memory.
-fn empty_text() -> Zeroizing<String> {
-    Zeroizing::new(String::with_capacity(MAX_CHARACTERS * char::MAX.len_utf8()))
-}
-
 impl Conversation {
     pub fn new() -> Self {
         Self {
@@ -52,7 +47,7 @@ impl Conversation {
             desktop: 0,
             message: String::new(),
             account: String::new(),
-            typed: empty_text(),
+            typed: typing::empty_text(),
             has_answered: false,
         }
     }
@@ -96,7 +91,7 @@ impl Conversation {
                 self.follow_account();
             }
             ToGreeter::Ask { text, is_secret } => {
-                self.typed = empty_text();
+                self.typed = typing::empty_text();
                 self.stage = Stage::Asking { text, is_secret };
             }
             ToGreeter::Tell(text) => self.message = text,
@@ -114,7 +109,7 @@ impl Conversation {
     }
 
     fn go_back(&mut self) {
-        self.typed = empty_text();
+        self.typed = typing::empty_text();
         self.stage = if self.accounts.is_empty() {
             Stage::Naming
         } else {
@@ -132,7 +127,7 @@ impl Conversation {
 
     fn begin(&mut self) -> FromGreeter {
         self.stage = Stage::Waiting;
-        self.typed = empty_text();
+        self.typed = typing::empty_text();
         let desktop = self.desktops.get(self.desktop);
         FromGreeter::Begin {
             account: self.account.clone(),
@@ -181,7 +176,7 @@ impl Conversation {
                 self.message.clear();
                 self.has_answered = true;
                 self.stage = Stage::Waiting;
-                Some(FromGreeter::Answer(std::mem::replace(&mut self.typed, empty_text())))
+                Some(FromGreeter::Answer(typing::take(&mut self.typed)))
             }
             _ => None,
         }
@@ -204,13 +199,8 @@ impl Conversation {
             (Stage::Choosing, Keysym::Return | Keysym::KP_Enter) => self.choose(self.selected),
             (Stage::Choosing | Stage::Waiting, _) => None,
             (_, Keysym::Return | Keysym::KP_Enter) => self.submit(),
-            (_, Keysym::BackSpace) => {
-                self.typed.pop();
-                None
-            }
             _ => {
-                let has_room = self.typed.chars().count() < MAX_CHARACTERS;
-                self.typed.extend(press.character.filter(|_| has_room));
+                typing::edit(&mut self.typed, press);
                 None
             }
         }

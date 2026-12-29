@@ -8,8 +8,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     painter::{Cached, Look, Painter},
-    prompt::{Entered, MAX_CHARACTERS, PROMPT_SIZE, Prompt, draw_prompt},
+    prompt::{Entered, PROMPT_SIZE, Prompt, draw_prompt},
     scene::Scene,
+    typing,
     unlock::Answer,
 };
 
@@ -62,7 +63,7 @@ impl LockScreen {
     pub fn new() -> Self {
         Self {
             stage: Stage::Clock,
-            password: empty_password(),
+            password: typing::empty_text(),
             message: String::new(),
             user_name: user_name(),
             clock: Cached::default(),
@@ -84,7 +85,7 @@ impl LockScreen {
         }
         match press.key {
             Keysym::Escape => {
-                self.password = empty_password();
+                self.password = typing::empty_text();
                 self.message.clear();
                 self.stage = Stage::Clock;
                 return None;
@@ -92,15 +93,9 @@ impl LockScreen {
             Keysym::Return | Keysym::KP_Enter if self.stage == Stage::Asking => {
                 self.message.clear();
                 self.stage = Stage::Checking;
-                return Some(std::mem::replace(&mut self.password, empty_password()));
+                return Some(typing::take(&mut self.password));
             }
-            Keysym::BackSpace => {
-                self.password.pop();
-            }
-            _ => {
-                let has_room = self.password.chars().count() < MAX_CHARACTERS;
-                self.password.extend(press.character.filter(|_| has_room));
-            }
+            _ => typing::edit(&mut self.password, press),
         }
         self.stage = Stage::Asking;
         None
@@ -154,11 +149,6 @@ impl LockScreen {
         scene.picture(around.shade, whole, SHADE_OPACITY);
         scene.picture(around.wallpaper, whole, 1.0);
     }
-}
-
-/// Reserves all the room at once, so no copies of a password stay behind in memory.
-fn empty_password() -> Zeroizing<String> {
-    Zeroizing::new(String::with_capacity(MAX_CHARACTERS * char::MAX.len_utf8()))
 }
 
 fn draw_clock(time: &str, date: &str, painter: &mut Painter) -> Texture {

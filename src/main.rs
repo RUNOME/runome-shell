@@ -3,6 +3,7 @@
 mod app_system;
 mod background;
 mod devices;
+mod dialog_parts;
 mod end_dialog;
 mod greeter;
 mod layout;
@@ -14,6 +15,7 @@ mod notifications;
 mod overview;
 mod painter;
 mod panel;
+mod permission;
 mod prompt;
 mod scene;
 mod screenshot;
@@ -24,6 +26,7 @@ mod switcher;
 mod system_menu;
 mod targets;
 mod title_bars;
+mod typing;
 mod unlock;
 mod window_layout;
 

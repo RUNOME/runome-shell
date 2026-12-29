@@ -2,6 +2,7 @@
 
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -33,6 +34,7 @@ use crate::{
     overview::{Overview, OverviewContext},
     painter::{Cached, Look, Painter},
     panel::{Notice, Panel, PanelContent, clock_text},
+    permission::Permissions,
     scene::Scene,
     screenshot::{self, Chooser, ChooserPicture, Saver},
     session::{Ending, SessionLink},
@@ -84,6 +86,8 @@ pub struct RnomeShell {
     /// The question that waits for an answer.
     dialog: Option<EndDialog>,
     dialog_picture: EndDialogPicture,
+    /// None when another program asks for passwords.
+    permissions: Option<Permissions>,
     role: Role,
     /// None when its thread could not start, and the defaults apply.
     settings_link: Option<SettingsLink>,
@@ -157,6 +161,7 @@ impl RnomeShell {
             is_power_open: false,
             dialog: None,
             dialog_picture: EndDialogPicture::default(),
+            permissions: None,
             role,
             settings_link: None,
             picture_chooser: None,
@@ -733,8 +738,8 @@ impl RnomeShell {
             Target::NotificationAction { id, index } => self.press_notification_button(id, index),
             Target::ClearNotifications => self.clear_notifications(),
             Target::DoNotDisturb => self.toggle_do_not_disturb(),
-            Target::DialogCancel => self.dialog = None,
-            Target::DialogConfirm => self.leave(compositor),
+            Target::DialogCancel => self.close_question(),
+            Target::DialogConfirm => self.confirm_question(compositor),
             Target::Window(id) => self.show_window(compositor, id),
             Target::CloseWindow(id) => compositor.close_window(id),
             Target::Workspace(index) => {
@@ -765,6 +770,9 @@ impl RnomeShell {
         }
         self.menu = None;
         self.dialog = None;
+        if let Some(permissions) = &mut self.permissions {
+            permissions.forget_typed();
+        }
         self.switcher.finish();
         self.lock_screen = Some(LockScreen::new());
         compositor.lock();
@@ -843,6 +851,46 @@ impl RnomeShell {
         self.menu = None;
         self.overview.hide();
         self.dialog = Some(EndDialog::new(ending));
+    }
+
+    fn is_asking_permission(&self) -> bool {
+        self.permissions.as_ref().is_some_and(Permissions::is_open)
+    }
+
+    /// Whether a dialog waits for an answer, which comes before everything else.
+    fn has_dialog(&self) -> bool {
+        self.dialog.is_some() || self.is_asking_permission()
+    }
+
+    fn close_question(&mut self) {
+        if let Some(permissions) = self.permissions.as_mut().filter(|permissions| permissions.is_open()) {
+            permissions.cancel();
+        } else {
+            self.dialog = None;
+        }
+    }
+
+    fn confirm_question(&mut self, compositor: &mut Compositor) {
+        if let Some(permissions) = self.permissions.as_mut().filter(|permissions| permissions.is_open()) {
+            permissions.confirm();
+        } else {
+            self.leave(compositor);
+        }
+    }
+
+    /// Shows the next question for a password once nothing else is open.
+    fn follow_permissions(&mut self) {
+        let is_busy = self.dialog.is_some()
+            || self.picture_chooser.is_some()
+            || self.switcher.is_open()
+            || self.lock_screen.is_some();
+        let Some(permissions) = &mut self.permissions else {
+            return;
+        };
+        if permissions.follow(!is_busy) {
+            self.menu = None;
+            self.overview.hide();
+        }
     }
 
     /// Ends the session the way the open dialog says.
@@ -941,6 +989,11 @@ impl Shell for RnomeShell {
                 Ok(login) => self.login = Some(login),
                 Err(error) => error!(%error, "Could not follow the login manager"),
             }
+            let waker = compositor.waker();
+            match Permissions::start(Arc::new(move || waker.wake())) {
+                Ok(permissions) => self.permissions = Some(permissions),
+                Err(error) => error!(%error, "Could not ask for passwords"),
+            }
         }
         if self.role.is_in_session {
             match SessionLink::start(compositor.waker()) {
@@ -988,6 +1041,7 @@ impl Shell for RnomeShell {
         self.follow_idle_time(compositor);
         self.follow_pictures(compositor, now);
         self.follow_notifications(compositor, now);
+        self.follow_permissions();
         compositor.redraw_after(self.next_paint(compositor, &clock));
         if self.lock_screen.is_some() {
             if !was_locked {
@@ -1010,6 +1064,11 @@ impl Shell for RnomeShell {
             let shade = self.background.shade(&self.painter);
             self.dialog_picture
                 .paint(dialog, screen, self.hovered, &shade, &mut self.painter, &mut scene);
+        }
+        if let Some(permissions) = &mut self.permissions {
+            let shade = self.background.shade(&self.painter);
+            let state = (self.hovered, compositor.is_caps_lock_on());
+            permissions.paint(screen, state, &shade, &mut self.painter, &mut scene);
         }
         self.switcher.paint(screen, &mut self.painter, &mut scene);
         if self.overview.is_open() || !compositor.has_fullscreen_window() {
@@ -1070,7 +1129,7 @@ impl Shell for RnomeShell {
     }
 
     fn has_keyboard(&self) -> bool {
-        let has_question = self.dialog.is_some() || self.picture_chooser.is_some();
+        let has_question = self.has_dialog() || self.picture_chooser.is_some();
         has_question || self.overview.is_open() || self.menu.is_some() || self.switcher.is_open()
     }
 
@@ -1085,7 +1144,7 @@ impl Shell for RnomeShell {
         }
         if self.is_elsewhere(position) {
             self.hovered = None;
-            return self.dialog.is_some();
+            return self.has_dialog();
         }
         if let Some(Target::Slider(slider)) = self.pressed {
             self.drag_slider(slider, position);
@@ -1110,7 +1169,7 @@ impl Shell for RnomeShell {
             }
             return true;
         }
-        if self.is_elsewhere(position) && self.dialog.is_none() {
+        if self.is_elsewhere(position) && !self.has_dialog() {
             // Going on with a window on another screen ends what the main one asks for.
             self.pressed = None;
             self.menu = None;
@@ -1180,11 +1239,15 @@ impl Shell for RnomeShell {
                 Keysym::Return | Keysym::KP_Enter | Keysym::space => self.take_chosen_picture(compositor),
                 _ => {}
             }
-        } else if self.dialog.is_some() {
+        } else if self.has_dialog() {
             match press.key {
-                Keysym::Escape => self.dialog = None,
-                Keysym::Return | Keysym::KP_Enter => self.leave(compositor),
-                _ => {}
+                Keysym::Escape => self.close_question(),
+                Keysym::Return | Keysym::KP_Enter => self.confirm_question(compositor),
+                _ => {
+                    if let Some(permissions) = &mut self.permissions {
+                        permissions.key(press);
+                    }
+                }
             }
         } else if self.switcher.is_open() {
             if press.key == Keysym::Escape {
@@ -1200,11 +1263,11 @@ impl Shell for RnomeShell {
     }
 
     fn action(&mut self, compositor: &mut Compositor, action: ShellAction) {
-        // A question comes before everything except the end of what already runs.
-        if self.dialog.is_some()
+        // A question comes before everything except locking and the end of what already runs.
+        if self.has_dialog()
             && !matches!(
                 action,
-                ShellAction::WorkspaceChanged | ShellAction::FinishSwitch | ShellAction::Media(_)
+                ShellAction::Lock | ShellAction::WorkspaceChanged | ShellAction::FinishSwitch | ShellAction::Media(_)
             )
         {
             return;

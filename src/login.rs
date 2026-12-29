@@ -45,7 +45,9 @@ trait LoginManager {
     interface = "org.freedesktop.login1.Session",
     default_service = "org.freedesktop.login1"
 )]
-trait LoginSession {
+pub trait LoginSession {
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn id(&self) -> zbus::Result<String>;
     fn set_locked_hint(&self, is_locked: bool) -> zbus::Result<()>;
 
     #[zbus(signal)]
@@ -98,7 +100,7 @@ impl LoginWatch {
     }
 }
 
-async fn own_session(bus: &Connection) -> zbus::Result<LoginSessionProxy<'static>> {
+pub async fn own_session(bus: &Connection) -> zbus::Result<LoginSessionProxy<'static>> {
     const OF_THIS_PROGRAM: &str = "auto";
     let path = LoginManagerProxy::new(bus).await?.get_session(OF_THIS_PROGRAM).await?;
     LoginSessionProxy::builder(bus).path(path).build().await

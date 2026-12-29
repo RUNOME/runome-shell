@@ -1,0 +1,84 @@
+//! What every dialog in the middle of the screen has in common.
+
+use rmutter::Texture;
+use rtk::{Align, Canvas, Point, Rect, Size, TextStyle, Weight};
+
+use crate::{
+    painter::{Painter, TEXT_SIZE},
+    scene::Scene,
+    targets::Target,
+};
+
+pub const RADIUS: f32 = 28.0;
+pub const PADDING: f32 = 24.0;
+pub const TITLE_HEIGHT: f32 = 32.0;
+pub const BUTTON_HEIGHT: f32 = 44.0;
+pub const BUTTON_SPACING: f32 = 12.0;
+const TITLE_TEXT_SCALE: f32 = 1.3;
+const SHADE_OPACITY: f32 = 0.5;
+
+/// Returns the button under the pointer when it belongs to a dialog.
+pub fn hovered_button(hovered: Option<Target>) -> Option<Target> {
+    hovered.filter(|target| matches!(target, Target::DialogCancel | Target::DialogConfirm))
+}
+
+/// Returns the places of the cancel and confirm buttons on a dialog.
+fn buttons(size: Size) -> [(Rect, Target); 2] {
+    let width = (size.width - PADDING * 2.0 - BUTTON_SPACING) / 2.0;
+    let y = size.height - PADDING - BUTTON_HEIGHT;
+    let button = |x: f32| Rect::new(x, y, width, BUTTON_HEIGHT);
+    [
+        (button(PADDING), Target::DialogCancel),
+        (button(PADDING + width + BUTTON_SPACING), Target::DialogConfirm),
+    ]
+}
+
+/// Starts a dialog with its title and both buttons.
+pub fn draw_frame(
+    size: Size,
+    title: &str,
+    confirm_name: &str,
+    hovered: Option<Target>,
+    painter: &mut Painter,
+) -> Canvas {
+    let palette = painter.palette();
+    let mut canvas = painter.popover(size, RADIUS);
+    let title_style = TextStyle::new(TEXT_SIZE * TITLE_TEXT_SCALE, palette.text)
+        .weight(Weight::Heavy)
+        .align(Align::Center);
+    let title_rect = Rect::new(PADDING, PADDING, size.width - PADDING * 2.0, TITLE_HEIGHT);
+    painter.text.draw(&mut canvas, title, title_rect, title_style);
+    for (rect, target) in buttons(size) {
+        let is_confirm = target == Target::DialogConfirm;
+        let label = if is_confirm { confirm_name } else { "Cancel" };
+        draw_button(&mut canvas, painter, rect, label, is_confirm, hovered == Some(target));
+    }
+    canvas
+}
+
+fn draw_button(canvas: &mut Canvas, painter: &mut Painter, rect: Rect, label: &str, is_main: bool, is_hovered: bool) {
+    const HOVERED_OPACITY: f32 = 0.85;
+    let palette = painter.palette();
+    let (background, ink) = match (is_main, is_hovered) {
+        (true, false) => (palette.text, palette.popover),
+        (true, true) => (palette.text.with_opacity(HOVERED_OPACITY), palette.popover),
+        (false, false) => (palette.control, palette.text),
+        (false, true) => (palette.control_hover, palette.text),
+    };
+    canvas.fill_rounded(rect, rect.height / 2.0, background);
+    let style = TextStyle::new(TEXT_SIZE, ink).weight(Weight::Bold).align(Align::Center);
+    painter.text.draw(canvas, label, rect, style);
+}
+
+/// Puts a dialog in the middle of the darkened screen.
+pub fn place(dialog: &Texture, size: Size, screen: Size, shade: &Texture, scene: &mut Scene) {
+    let center = Point::new((screen.width / 2.0).round(), (screen.height / 2.0).round());
+    let rect = Rect::centered_at(center, size);
+    scene.picture(dialog, rect, 1.0);
+    for (button, target) in buttons(size) {
+        scene.target(button.translated(rect.x, rect.y), target);
+    }
+    // The shade covers everything, so nothing behind the dialog can be clicked.
+    scene.picture(shade, Rect::from_size(screen), SHADE_OPACITY);
+    scene.target(Rect::from_size(screen), Target::Surface);
+}

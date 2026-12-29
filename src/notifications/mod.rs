@@ -12,6 +12,7 @@ use rtk::Pixmap;
 
 pub use cards::{Cards, ListView};
 pub use server::{NotificationEvent, NotificationServer};
+pub use text::limited;
 pub use tray::{Surroundings, Tray};
 
 /// What a click on the message itself does, by the rules of the notification service.
