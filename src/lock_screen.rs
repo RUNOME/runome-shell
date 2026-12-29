@@ -43,6 +43,8 @@ pub struct LockScreen {
 /// The desktop around the lock screen.
 pub struct Surroundings<'a> {
     pub screen: Size,
+    /// The part of the screen that nothing covers.
+    pub room: Size,
     pub now: &'a ZonedDateTime,
     pub is_caps_lock_on: bool,
     pub wallpaper: &'a Texture,
@@ -76,6 +78,11 @@ impl LockScreen {
         if self.stage == Stage::Clock {
             self.stage = Stage::Asking;
         }
+    }
+
+    /// Returns whether the question for the password shows.
+    pub fn is_asking(&self) -> bool {
+        self.stage != Stage::Clock
     }
 
     /// Reacts to a key and returns the password once it is complete.
@@ -116,14 +123,15 @@ impl LockScreen {
     pub fn paint(&mut self, around: &Surroundings<'_>, painter: &mut Painter, scene: &mut Scene) {
         let screen = around.screen;
         let whole = Rect::from_size(screen);
-        let middle = |y: f32| Point::new((screen.width / 2.0).round(), y.round());
+        let room = around.room;
+        let middle = |y: f32| Point::new((room.width / 2.0).round(), y.round());
         if self.stage == Stage::Clock {
             let time = around.now.strftime("%-I:%M").to_string();
             let date = around.now.strftime("%A, %B %-d").to_string();
             let texture = self.clock.get((painter.look, time, date), |(_, time, date)| {
                 draw_clock(time, date, painter)
             });
-            let rect = Rect::centered_at(middle(screen.height * CLOCK_POSITION), CLOCK_SIZE);
+            let rect = Rect::centered_at(middle(room.height * CLOCK_POSITION), CLOCK_SIZE);
             scene.picture(&texture, rect, 1.0);
         } else {
             let message = match (self.message.is_empty(), around.is_caps_lock_on) {
@@ -143,7 +151,7 @@ impl LockScreen {
                 message,
             };
             let texture = self.prompt.get(content, |content| draw_prompt(content, painter));
-            let rect = Rect::centered_at(middle(screen.height / 2.0), PROMPT_SIZE);
+            let rect = Rect::centered_at(middle(room.height / 2.0), PROMPT_SIZE);
             scene.picture(&texture, rect, 1.0);
         }
         scene.picture(around.shade, whole, SHADE_OPACITY);

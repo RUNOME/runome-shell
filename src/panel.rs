@@ -53,6 +53,8 @@ pub struct PanelContent {
     pub notice: Notice,
     /// Whether another program sees the screen.
     pub is_shared: bool,
+    /// Whether the keyboard on the screen is open, or nothing when it has no button.
+    pub keyboard: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +64,7 @@ pub struct PanelLayout {
     pub system: Rect,
     /// The sign that the screen is shared.
     pub sharing: Option<Rect>,
+    pub keyboard: Option<Rect>,
 }
 
 #[derive(Default)]
@@ -82,12 +85,19 @@ fn layout(content: &PanelContent, painter: &mut Painter) -> PanelLayout {
     let system_width = system + BUTTON_PADDING * 2.0;
     let system = button(content.width - EDGE_MARGIN - system_width, system);
     let sign_width = SYMBOL_SIZE + BUTTON_PADDING * 2.0;
-    let sharing = button(system.x - SIGN_SPACING - sign_width, SYMBOL_SIZE);
+    let mut sign_x = system.x;
+    let mut sign = |is_shown: bool| {
+        is_shown.then(|| {
+            sign_x -= SIGN_SPACING + sign_width;
+            button(sign_x, SYMBOL_SIZE)
+        })
+    };
     PanelLayout {
         activities: button(EDGE_MARGIN, dots),
         clock: button((content.width - clock) / 2.0 - BUTTON_PADDING, clock),
         system,
-        sharing: content.is_shared.then_some(sharing),
+        sharing: sign(content.is_shared),
+        keyboard: sign(content.keyboard.is_some()),
     }
 }
 
@@ -119,6 +129,16 @@ fn draw(content: &PanelContent, places: &PanelLayout, painter: &mut Painter) -> 
     }
     if let Some(sign) = places.sharing {
         draw_sharing_sign(&mut canvas, sign, content.hovered == Some(Target::StopSharing), painter);
+    }
+    if let Some(sign) = places.keyboard {
+        let shape = Rect::new(sign.x, BUTTON_MARGIN, sign.width, sign.height - BUTTON_MARGIN * 2.0);
+        if content.keyboard == Some(true) {
+            canvas.fill_rounded(shape, shape.height / 2.0, palette.control_hover);
+        } else if content.hovered == Some(Target::ScreenKeyboard) {
+            canvas.fill_rounded(shape, shape.height / 2.0, palette.control);
+        }
+        let symbol = Rect::centered_at(sign.center(), Size::new(SYMBOL_SIZE, SYMBOL_SIZE));
+        painter.symbol(&mut canvas, "input-keyboard-symbolic", symbol, palette.text);
     }
     draw_dots(&mut canvas, content, places.activities, palette.accent);
     painter.text.draw(
@@ -193,6 +213,9 @@ impl Panel {
         scene.target(places.system, Target::SystemMenu);
         if let Some(sign) = places.sharing {
             scene.target(sign, Target::StopSharing);
+        }
+        if let Some(sign) = places.keyboard {
+            scene.target(sign, Target::ScreenKeyboard);
         }
         scene.target(whole, Target::Surface);
         places

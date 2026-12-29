@@ -9,8 +9,9 @@ use std::{
 use jiff::{ToSpan, ZonedDateTime, civil::Date};
 use rlibadwaita::ColorScheme;
 use rmutter::{
-    Actor, Compositor, Insets, KeyPress, Keysym, Logical, MediaKey, MouseButton, Picture, PicturePart, Preferences,
-    Rectangle, ScreenMode, ScreenPreference, ScreenSide, ScreenTurn, Shell, ShellAction, Texture, TitleBar, WindowId,
+    Actor, Compositor, Finger, Insets, KeyPress, Keysym, Logical, MediaKey, MouseButton, Picture, PicturePart,
+    Preferences, Rectangle, ScreenMode, ScreenPreference, ScreenSide, ScreenTurn, Shell, ShellAction, Texture,
+    TitleBar, WindowId,
 };
 use rnome_settings_daemon::{
     Settings,
@@ -39,6 +40,7 @@ use crate::{
     panel::{Notice, Panel, PanelContent, clock_text},
     permission::Permissions,
     scene::Scene,
+    screen_keyboard::{self, Need, Presser, ScreenKeyboard},
     screenshot::{self, Screenshots},
     session::{Ending, SessionLink},
     sharing::Sharing,
@@ -96,6 +98,7 @@ pub struct RnomeShell {
     /// None when its thread could not start, and the defaults apply.
     settings_link: Option<SettingsLink>,
     screenshots: Screenshots,
+    keyboard: ScreenKeyboard,
     /// Where the pointer was last seen.
     pointer: Point,
     /// Whether the computer sleeps already because nobody used it.
@@ -205,6 +208,7 @@ impl RnomeShell {
             role,
             settings_link: None,
             screenshots: Screenshots::new(),
+            keyboard: ScreenKeyboard::default(),
             pointer: Point::default(),
             has_suspended: false,
             has_own_wallpaper: wallpaper.is_some(),
@@ -501,7 +505,7 @@ impl RnomeShell {
         let is_panel_target = |target: &Target| {
             matches!(
                 target,
-                Target::Activities | Target::Clock | Target::SystemMenu | Target::StopSharing
+                Target::Activities | Target::Clock | Target::SystemMenu | Target::StopSharing | Target::ScreenKeyboard
             )
         };
         let is_overview = self.overview.is_open();
@@ -520,6 +524,7 @@ impl RnomeShell {
             is_transparent: is_overview,
             notice: self.notice(),
             is_shared: self.sharing.as_ref().is_some_and(Sharing::is_active),
+            keyboard: self.keyboard.is_offered().then_some(self.keyboard.is_open()),
         };
         let mut front = Scene::default();
         let places = self.panel.paint(content, &mut self.painter, &mut front);
@@ -779,6 +784,11 @@ impl RnomeShell {
                     sharing.stop_all(compositor);
                 }
             }
+            Target::ScreenKeyboard => {
+                let strokes = self.keyboard.toggle();
+                screen_keyboard::send(compositor, strokes);
+            }
+            Target::Search => self.keyboard.invite(),
             Target::Window(id) => self.show_window(compositor, id),
             Target::CloseWindow(id) => compositor.close_window(id),
             Target::Workspace(index) => {
@@ -799,7 +809,7 @@ impl RnomeShell {
             | Target::GreeterDesktops
             | Target::GreeterDesktop(_)
             | Target::GreeterPower(_) => {}
-            Target::Surface | Target::Search | Target::Slider(_) => {}
+            Target::Surface | Target::Slider(_) => {}
         }
     }
 
@@ -854,8 +864,39 @@ impl RnomeShell {
         }
     }
 
+    /// Shows the keyboard on the screen when it is the way to type.
+    fn follow_keyboard(&mut self, compositor: &mut Compositor) {
+        let is_always_wanted = self
+            .settings_link
+            .as_ref()
+            .is_some_and(|link| link.settings().has_screen_keyboard);
+        let is_offered = is_always_wanted || compositor.is_touched();
+        compositor.follow_text_fields(is_offered);
+        let is_typing = if let Some(lock_screen) = &self.lock_screen {
+            lock_screen.is_asking()
+        } else if self.has_keyboard() {
+            let is_searching = self.overview.is_searching() || self.keyboard.is_invited();
+            self.is_asking_permission() || self.overview.is_open() && is_searching
+        } else {
+            compositor.is_in_text_field()
+        };
+        let need = Need { is_offered, is_typing };
+        let strokes = self.keyboard.follow(self.screen, need);
+        screen_keyboard::send(compositor, strokes);
+    }
+
+    /// Offers a press to the keyboard on the screen, which lies over everything.
+    fn press_keyboard(&mut self, compositor: &mut Compositor, presser: Presser, position: Point) -> bool {
+        let strokes = self.keyboard.press(presser, position);
+        let is_used = strokes.is_some();
+        screen_keyboard::send(compositor, strokes.unwrap_or_default());
+        is_used
+    }
+
     fn paint_lock_screen(&mut self, compositor: &Compositor, screen: Size, clock: &ZonedDateTime) -> Vec<Actor> {
         let mut scene = Scene::default();
+        let layout = &compositor.preferences().keyboard_layout;
+        self.keyboard.paint(layout, &mut self.painter, &mut scene);
         self.level_popup
             .paint(screen, self.painted_at, &mut self.painter, &mut scene);
         if let Some(lock_screen) = &mut self.lock_screen {
@@ -863,6 +904,7 @@ impl RnomeShell {
             let shade = self.background.shade(&self.painter);
             let around = Surroundings {
                 screen,
+                room: self.keyboard.room(),
                 now: clock,
                 is_caps_lock_on: compositor.is_caps_lock_on(),
                 wallpaper: &wallpaper,
@@ -1100,7 +1142,7 @@ impl Shell for RnomeShell {
     fn insets(&self) -> Insets {
         Insets {
             top: PANEL_HEIGHT as i32,
-            bottom: 0,
+            bottom: self.keyboard.height() as i32,
         }
     }
 
@@ -1120,6 +1162,7 @@ impl Shell for RnomeShell {
         self.follow_notifications(compositor, now);
         self.follow_permissions();
         self.follow_sharing(compositor);
+        self.follow_keyboard(compositor);
         compositor.redraw_after(self.next_paint(compositor, &clock));
         if self.lock_screen.is_some() {
             if !was_locked {
@@ -1132,22 +1175,25 @@ impl Shell for RnomeShell {
             dialog.refused(refusal);
         }
         let mut scene = Scene::default();
+        let layout = &compositor.preferences().keyboard_layout;
+        self.keyboard.paint(layout, &mut self.painter, &mut scene);
+        let room = self.keyboard.room();
         let shade = self.background.shade(&self.painter);
         self.screenshots.paint(screen, &shade, &mut self.painter, &mut scene);
         self.level_popup.paint(screen, now, &mut self.painter, &mut scene);
         if let Some(dialog) = &self.dialog {
             let shade = self.background.shade(&self.painter);
             self.dialog_picture
-                .paint(dialog, screen, self.hovered, &shade, &mut self.painter, &mut scene);
+                .paint(dialog, room, self.hovered, &shade, &mut self.painter, &mut scene);
         }
         if let Some(permissions) = &mut self.permissions {
             let shade = self.background.shade(&self.painter);
             let state = (self.hovered, compositor.is_caps_lock_on());
-            permissions.paint(screen, state, &shade, &mut self.painter, &mut scene);
+            permissions.paint(room, state, &shade, &mut self.painter, &mut scene);
         }
         if let Some(sharing) = &mut self.sharing {
             let shade = self.background.shade(&self.painter);
-            sharing.paint(screen, self.hovered, &shade, &mut self.painter, &mut scene);
+            sharing.paint(room, self.hovered, &shade, &mut self.painter, &mut scene);
         }
         self.switcher.paint(screen, &mut self.painter, &mut scene);
         if self.overview.is_open() || !compositor.has_fullscreen_window() {
@@ -1214,6 +1260,10 @@ impl Shell for RnomeShell {
 
     fn pointer_moved(&mut self, _compositor: &mut Compositor, position: Point) -> bool {
         self.pointer = position;
+        if self.keyboard.covers(position) && self.pressed.is_none() {
+            self.hovered = None;
+            return true;
+        }
         if self.lock_screen.is_some() {
             return true;
         }
@@ -1234,9 +1284,20 @@ impl Shell for RnomeShell {
     }
 
     fn button(&mut self, compositor: &mut Compositor, position: Point, button: MouseButton, is_pressed: bool) -> bool {
+        if is_pressed {
+            if self.press_keyboard(compositor, Presser::Pointer, position) {
+                return true;
+            }
+        } else {
+            let strokes = self.keyboard.release(Presser::Pointer);
+            screen_keyboard::send(compositor, strokes);
+        }
         if let Some(lock_screen) = &mut self.lock_screen {
             self.pressed = None;
-            lock_screen.ask();
+            if is_pressed {
+                lock_screen.ask();
+                self.keyboard.invite();
+            }
             return true;
         }
         if self.screenshots.is_asking() {
@@ -1276,6 +1337,15 @@ impl Shell for RnomeShell {
             }
         }
         is_ours
+    }
+
+    fn finger_down(&mut self, compositor: &mut Compositor, finger: Finger, position: Point) -> bool {
+        self.press_keyboard(compositor, Presser::Finger(finger), position)
+    }
+
+    fn finger_up(&mut self, compositor: &mut Compositor, finger: Finger) {
+        let strokes = self.keyboard.release(Presser::Finger(finger));
+        screen_keyboard::send(compositor, strokes);
     }
 
     fn scrolled(&mut self, compositor: &mut Compositor, position: Point, notches: f64) -> bool {

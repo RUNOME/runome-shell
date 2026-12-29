@@ -62,6 +62,11 @@ impl Conversation {
         }
     }
 
+    /// Returns whether the user can type an answer.
+    pub fn is_asking(&self) -> bool {
+        matches!(self.stage, Stage::Naming | Stage::Asking { .. })
+    }
+
     /// Returns what the empty field says and what is in it.
     pub fn field(&self) -> (String, Entered) {
         let text = || Entered::Text(self.typed.to_string());

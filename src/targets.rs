@@ -68,6 +68,8 @@ pub enum Target {
     ShareChoice(usize),
     /// The sign on the panel that the screen is shared, which ends that.
     StopSharing,
+    /// The button on the panel that shows or hides the keyboard on the screen.
+    ScreenKeyboard,
     Search,
     Window(WindowId),
     CloseWindow(WindowId),

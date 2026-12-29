@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use jiff::ZonedDateTime;
 use rdm::messages::{FromGreeter, PowerAction};
-use rmutter::{Actor, Compositor, Insets, KeyPress, MouseButton, Shell, ShellAction, Texture, TitleBar};
+use rmutter::{Actor, Compositor, Finger, Insets, KeyPress, MouseButton, Shell, ShellAction, Texture, TitleBar};
 use rtk::{Point, Rect, Size};
 use tracing::error;
 
@@ -21,6 +21,7 @@ use crate::{
     },
     painter::Painter,
     scene::Scene,
+    screen_keyboard::{self, Need, Presser, ScreenKeyboard},
     targets::{Target, Targets},
     title_bars::TitleBars,
     until_next_minute,
@@ -33,6 +34,7 @@ pub struct Greeter {
     is_desktop_list_open: bool,
     background: Background,
     painter: Painter,
+    keyboard: ScreenKeyboard,
     pictures: Pictures,
     title_bars: TitleBars,
     targets: Targets,
@@ -50,6 +52,7 @@ impl Greeter {
             is_desktop_list_open: false,
             background: Background::new(None),
             painter: Painter::new(),
+            keyboard: ScreenKeyboard::default(),
             pictures: Pictures::default(),
             title_bars: TitleBars::default(),
             targets: Targets::default(),
@@ -124,10 +127,18 @@ impl Shell for Greeter {
         let clock = ZonedDateTime::now();
         compositor.redraw_after(until_next_minute(&clock));
         let mut scene = Scene::default();
+        let need = Need {
+            is_offered: compositor.is_touched(),
+            is_typing: self.conversation.is_asking(),
+        };
+        let strokes = self.keyboard.follow(screen, need);
+        screen_keyboard::send(compositor, strokes);
+        let layout = &compositor.preferences().keyboard_layout;
+        self.keyboard.paint(layout, &mut self.painter, &mut scene);
         self.pictures.paint(
             &self.conversation,
             &picture::Around {
-                screen,
+                screen: self.keyboard.room(),
                 clock: &clock,
                 hovered: self.hovered,
                 is_desktop_list_open: self.is_desktop_list_open,
@@ -160,12 +171,25 @@ impl Shell for Greeter {
         true
     }
 
-    fn button(&mut self, _compositor: &mut Compositor, position: Point, button: MouseButton, is_pressed: bool) -> bool {
+    fn button(&mut self, compositor: &mut Compositor, position: Point, button: MouseButton, is_pressed: bool) -> bool {
         if button != MouseButton::Left {
+            return true;
+        }
+        let strokes = if is_pressed {
+            self.keyboard.press(Presser::Pointer, position)
+        } else {
+            Some(self.keyboard.release(Presser::Pointer))
+        };
+        let is_typed = is_pressed && strokes.is_some();
+        screen_keyboard::send(compositor, strokes.unwrap_or_default());
+        if is_typed {
             return true;
         }
         let target = self.targets.at(position);
         if is_pressed {
+            if self.conversation.is_asking() {
+                self.keyboard.invite();
+            }
             self.pressed = target;
         } else if let Some(target) = self.pressed.take().filter(|pressed| Some(*pressed) == target) {
             self.use_target(target);
@@ -173,6 +197,18 @@ impl Shell for Greeter {
             self.is_desktop_list_open = false;
         }
         true
+    }
+
+    fn finger_down(&mut self, compositor: &mut Compositor, finger: Finger, position: Point) -> bool {
+        let strokes = self.keyboard.press(Presser::Finger(finger), position);
+        let is_typed = strokes.is_some();
+        screen_keyboard::send(compositor, strokes.unwrap_or_default());
+        is_typed
+    }
+
+    fn finger_up(&mut self, compositor: &mut Compositor, finger: Finger) {
+        let strokes = self.keyboard.release(Presser::Finger(finger));
+        screen_keyboard::send(compositor, strokes);
     }
 
     fn scrolled(&mut self, _compositor: &mut Compositor, _position: Point, _notches: f64) -> bool {

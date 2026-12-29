@@ -17,6 +17,7 @@ mod panel;
 mod permission;
 mod prompt;
 mod scene;
+mod screen_keyboard;
 mod screenshot;
 mod session;
 mod sharing;
