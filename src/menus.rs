@@ -166,8 +166,8 @@ fn draw_calendar(content: &CalendarContent, places: &CalendarLayout, painter: &m
         let day = first.saturating_add(offset.days());
         let rect = cell((offset % DAYS_PER_WEEK) as usize, (offset / DAYS_PER_WEEK) as usize + 1);
         let style = if day == content.today {
-            canvas.fill_circle(rect.center(), TODAY_SIZE / 2.0, palette.text);
-            TextStyle::new(TEXT_SIZE, palette.popover).weight(Weight::Bold)
+            canvas.fill_circle(rect.center(), TODAY_SIZE / 2.0, palette.accent);
+            TextStyle::new(TEXT_SIZE, palette.accent_text).weight(Weight::Bold)
         } else if day.month() == content.month.month() {
             normal
         } else {
@@ -185,7 +185,7 @@ fn draw_switch(canvas: &mut Canvas, painter: &Painter, rect: Rect, is_on: bool) 
     const KNOB_MARGIN: f32 = 3.0;
     let palette = painter.palette();
     let (background, knob) = if is_on {
-        (palette.text, palette.popover)
+        (palette.accent, palette.accent_text)
     } else {
         (palette.control_hover, palette.text)
     };

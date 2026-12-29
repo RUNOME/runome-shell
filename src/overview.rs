@@ -553,7 +553,7 @@ fn draw_dash(content: &DashContent, tiles: &[Rect], size: Size, apps: &AppSystem
         painter.icon(&mut canvas, &[icon, "application-x-executable"], icon_rect(tile));
         if item.is_running {
             let dot = Point::new(tile.center().x, tile.bottom() - RUNNING_DOT_RADIUS * 2.0);
-            canvas.fill_circle(dot, RUNNING_DOT_RADIUS, palette.text);
+            canvas.fill_circle(dot, RUNNING_DOT_RADIUS, palette.accent);
         }
     }
     if let Some(tile) = content.separator.and_then(|index| tiles.get(index)) {

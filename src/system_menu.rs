@@ -262,9 +262,9 @@ fn draw_tile(canvas: &mut Canvas, painter: &mut Painter, rect: Rect, tile: &Tile
     const TEXT_MARGIN: f32 = 10.0;
     const LINE_HEIGHT: f32 = 18.0;
     let palette = painter.palette();
-    // A tile that is on swaps the colors of text and menu.
     let (background, ink) = match (tile.is_on, hovered == Some(tile.target)) {
-        (true, _) => (palette.text, palette.popover),
+        (true, true) => (palette.accent_hover, palette.accent_text),
+        (true, false) => (palette.accent, palette.accent_text),
         (false, true) => (palette.control_hover, palette.text),
         (false, false) => (palette.control, palette.text),
     };
@@ -304,7 +304,7 @@ pub fn draw_level(canvas: &mut Canvas, painter: &Painter, rect: Rect, level: f32
     canvas.fill_rounded(rect, radius, palette.control_hover);
     let filled = rect.width * level.clamp(0.0, 1.0);
     if filled >= rect.height {
-        canvas.fill_rounded(Rect::new(rect.x, rect.y, filled, rect.height), radius, palette.text);
+        canvas.fill_rounded(Rect::new(rect.x, rect.y, filled, rect.height), radius, palette.accent);
     }
 }
 

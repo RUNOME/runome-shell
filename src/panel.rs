@@ -107,7 +107,7 @@ fn draw(content: &PanelContent, places: &PanelLayout, painter: &mut Painter) -> 
         let shape = Rect::new(rect.x, BUTTON_MARGIN, rect.width, rect.height - BUTTON_MARGIN * 2.0);
         canvas.fill_rounded(shape, shape.height / 2.0, color);
     }
-    draw_dots(&mut canvas, content, places.activities);
+    draw_dots(&mut canvas, content, places.activities, palette.accent);
     painter.text.draw(
         &mut canvas,
         &content.clock,
@@ -131,7 +131,7 @@ fn draw_notice(canvas: &mut Canvas, notice: Notice, clock: Rect, painter: &mut P
     let center = Point::new(clock.right() - (BUTTON_PADDING + NOTICE_ROOM) / 2.0, PANEL_HEIGHT / 2.0);
     match notice {
         Notice::None => {}
-        Notice::Unseen => canvas.fill_circle(center, DOT_RADIUS, Color::WHITE),
+        Notice::Unseen => canvas.fill_circle(center, DOT_RADIUS, painter.dark_palette().accent),
         Notice::DoNotDisturb => {
             let rect = Rect::centered_at(center, Size::new(SIGN_SIZE, SIGN_SIZE));
             painter.symbol(canvas, "notifications-disabled-symbolic", rect, Color::WHITE);
@@ -140,12 +140,12 @@ fn draw_notice(canvas: &mut Canvas, notice: Notice, clock: Rect, painter: &mut P
 }
 
 /// Draws one dot for each workspace, wider for the one in view.
-fn draw_dots(canvas: &mut Canvas, content: &PanelContent, button: Rect) {
+fn draw_dots(canvas: &mut Canvas, content: &PanelContent, button: Rect, active: Color) {
     let mut x = button.x + BUTTON_PADDING;
     for index in 0..content.workspace_count {
         let is_active = index == content.active_workspace;
         let (width, color) = if is_active {
-            (PILL_WIDTH, Color::WHITE)
+            (PILL_WIDTH, active)
         } else {
             (DOT_SIZE, Color::WHITE.with_opacity(IDLE_DOT_OPACITY))
         };

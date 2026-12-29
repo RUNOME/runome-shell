@@ -57,11 +57,10 @@ pub fn draw_frame(
 }
 
 fn draw_button(canvas: &mut Canvas, painter: &mut Painter, rect: Rect, label: &str, is_main: bool, is_hovered: bool) {
-    const HOVERED_OPACITY: f32 = 0.85;
     let palette = painter.palette();
     let (background, ink) = match (is_main, is_hovered) {
-        (true, false) => (palette.text, palette.popover),
-        (true, true) => (palette.text.with_opacity(HOVERED_OPACITY), palette.popover),
+        (true, false) => (palette.accent, palette.accent_text),
+        (true, true) => (palette.accent_hover, palette.accent_text),
         (false, false) => (palette.control, palette.text),
         (false, true) => (palette.control_hover, palette.text),
     };
