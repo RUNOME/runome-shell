@@ -1,7 +1,9 @@
 //! Lets other programs see a screen or window, but only what the user chose and only until the user stops it.
 
+mod access;
 mod chooser;
 mod frames;
+mod picture_portal;
 mod portal;
 mod stream;
 
@@ -16,6 +18,7 @@ use rtk::{Size, apps::AppSystem};
 use tracing::{error, info};
 
 use self::{
+    access::{AccessQuestion, AccessRequest},
     chooser::{Chooser, Content},
     portal::{ChosenStream, SessionCloser, ShareRequest, SharingEvent},
     stream::RunningStream,
@@ -24,6 +27,7 @@ use crate::{
     painter::{Cached, Painter},
     permission::Wake,
     scene::Scene,
+    screenshot::PictureRequest,
     targets::Target,
 };
 
@@ -48,7 +52,11 @@ pub struct Sharing {
     wake: Wake,
     closer: SessionCloser,
     waiting: VecDeque<ShareRequest>,
+    waiting_pictures: VecDeque<PictureRequest>,
+    waiting_access: VecDeque<AccessRequest>,
     question: Option<Question>,
+    access: Option<AccessQuestion>,
+    access_picture: Cached<access::Content>,
     picture: Cached<Content>,
     active: Vec<ActiveShare>,
     last_number: u64,
@@ -64,7 +72,11 @@ impl Sharing {
             wake,
             closer,
             waiting: VecDeque::new(),
+            waiting_pictures: VecDeque::new(),
+            waiting_access: VecDeque::new(),
             question: None,
+            access: None,
+            access_picture: Cached::default(),
             picture: Cached::default(),
             active: Vec::new(),
             last_number: 0,
@@ -72,7 +84,7 @@ impl Sharing {
     }
 
     pub fn is_asking(&self) -> bool {
-        self.question.is_some()
+        self.question.is_some() || self.access.is_some()
     }
 
     /// Returns whether another program sees something right now.
@@ -85,7 +97,8 @@ impl Sharing {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 SharingEvent::Asked(request) => self.waiting.push_back(request),
-                SharingEvent::Withdrawn(handle) => self.forget(|request| request.handle == handle),
+                SharingEvent::AccessAsked(request) => self.waiting_access.push_back(request),
+                SharingEvent::PictureAsked(request) => self.waiting_pictures.push_back(request),
                 SharingEvent::SessionClosed(session) => {
                     self.forget(|request| request.session == session);
                     self.stop(compositor, |share| share.session == session);
@@ -93,7 +106,10 @@ impl Sharing {
                 SharingEvent::StreamEnded(number) => self.stream_ended(compositor, number),
             }
         }
-        let is_new = self.question.is_none() && has_room && self.open_next(apps);
+        self.forget(|request| request.answer.is_canceled());
+        self.waiting_access.retain(|request| !request.answer.is_canceled());
+        self.access.take_if(|question| question.request.answer.is_canceled());
+        let is_new = !self.is_asking() && has_room && self.open_next(apps);
         if let Some(question) = &mut self.question {
             question
                 .chooser
@@ -102,7 +118,20 @@ impl Sharing {
         is_new
     }
 
+    /// Returns the next program that wants a picture or a color, once there is room for a question.
+    pub fn next_picture_request(&mut self, has_room: bool) -> Option<PictureRequest> {
+        self.waiting_pictures.retain(|request| !request.is_over());
+        if !has_room || self.is_asking() {
+            return None;
+        }
+        self.waiting_pictures.pop_front()
+    }
+
     fn open_next(&mut self, apps: &AppSystem) -> bool {
+        self.access = self.waiting_access.pop_front().map(AccessQuestion::new);
+        if self.access.is_some() {
+            return true;
+        }
         self.question = self.waiting.pop_front().map(|request| {
             let asker = chooser::asker_name(&request.app_id, apps);
             Question {
@@ -149,6 +178,7 @@ impl Sharing {
     pub fn cancel(&mut self) {
         // The program hears of it because its request is dropped.
         self.question = None;
+        self.access = None;
         // The next request may wait already.
         (self.wake)();
     }
@@ -171,8 +201,18 @@ impl Sharing {
         }
     }
 
-    /// Shares what the user chose, unless nothing is chosen yet.
+    /// Does what the open question is about, once it can be answered.
     pub fn confirm(&mut self, compositor: &mut Compositor) {
+        if let Some(question) = self.access.take_if(|question| question.is_noticed()) {
+            // A program that no longer waits needs no permission.
+            question.request.answer.send(true).unwrap_or_default();
+            (self.wake)();
+        }
+        self.share_chosen(compositor);
+    }
+
+    /// Shares what the user chose, unless nothing is chosen yet.
+    fn share_chosen(&mut self, compositor: &mut Compositor) {
         let has_choice = |question: &mut Question| !question.chooser.selected().is_empty();
         let Some(question) = self.question.take_if(has_choice) else {
             return;
@@ -243,6 +283,9 @@ impl Sharing {
         painter: &mut Painter,
         scene: &mut Scene,
     ) {
+        if let Some(question) = &self.access {
+            question.paint(&mut self.access_picture, (screen, hovered), shade, painter, scene);
+        }
         if let Some(question) = &self.question {
             question
                 .chooser

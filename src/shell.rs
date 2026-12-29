@@ -39,7 +39,7 @@ use crate::{
     panel::{Notice, Panel, PanelContent, clock_text},
     permission::Permissions,
     scene::Scene,
-    screenshot::{self, Chooser, ChooserPicture, Saver},
+    screenshot::{self, Screenshots},
     session::{Ending, SessionLink},
     sharing::Sharing,
     status::Status,
@@ -51,8 +51,6 @@ use crate::{
     until_next_minute,
 };
 
-/// Where the main screen starts.
-const MAIN_SCREEN: (f64, f64) = (0.0, 0.0);
 /// How often the battery and network are read.
 const STATUS_INTERVAL: Duration = Duration::from_secs(10);
 /// How much one press of a key changes the volume or brightness.
@@ -97,12 +95,7 @@ pub struct RnomeShell {
     role: Role,
     /// None when its thread could not start, and the defaults apply.
     settings_link: Option<SettingsLink>,
-    /// The question which part of the screen to take a picture of.
-    picture_chooser: Option<Chooser>,
-    chooser_picture: ChooserPicture,
-    /// The area of the picture that is being taken.
-    picture_area: Option<Rect>,
-    picture_saver: Saver,
+    screenshots: Screenshots,
     /// Where the pointer was last seen.
     pointer: Point,
     /// Whether the computer sleeps already because nobody used it.
@@ -211,10 +204,7 @@ impl RnomeShell {
             sharing: None,
             role,
             settings_link: None,
-            picture_chooser: None,
-            chooser_picture: ChooserPicture::default(),
-            picture_area: None,
-            picture_saver: Saver::new(),
+            screenshots: Screenshots::new(),
             pointer: Point::default(),
             has_suspended: false,
             has_own_wallpaper: wallpaper.is_some(),
@@ -424,32 +414,19 @@ impl RnomeShell {
             return;
         }
         match part {
-            PicturePart::Chosen => {
-                self.picture_chooser = Some(Chooser::default());
-                return;
-            }
-            PicturePart::Screen => self.picture_area = None,
+            PicturePart::Chosen => self.screenshots.ask(),
+            PicturePart::Screen => self.screenshots.take_for_user(compositor, None, self.pointer),
             PicturePart::ActiveWindow => {
                 let window = compositor.focused_window().and_then(|id| compositor.window(id));
-                self.picture_area = window.map(|managed| to_rect(compositor.place_of(managed)));
+                let area = window.map(|managed| to_rect(compositor.place_of(managed)));
+                self.screenshots.take_for_user(compositor, area, self.pointer);
             }
-        }
-        // The middle of a window decides which screen it is on.
-        let position = self.picture_area.map_or(self.pointer, |area| area.center());
-        compositor.take_picture((f64::from(position.x), f64::from(position.y)).into());
-    }
-
-    /// Takes a picture of the chosen area, without the question itself.
-    fn take_chosen_picture(&mut self, compositor: &mut Compositor) {
-        if let Some(chooser) = self.picture_chooser.take() {
-            self.picture_area = chooser.area();
-            compositor.take_picture(MAIN_SCREEN.into());
         }
     }
 
     /// Copies a picture that was saved and tells the user about it.
     fn follow_pictures(&mut self, compositor: &mut Compositor, now: Instant) {
-        while let Some(mut result) = self.picture_saver.result() {
+        while let Some(mut result) = self.screenshots.saved() {
             if let Ok(saved) = &result {
                 compositor.copy("image/png", saved.png.clone());
             }
@@ -952,7 +929,7 @@ impl RnomeShell {
     fn follow_permissions(&mut self) {
         let is_busy = self.dialog.is_some()
             || self.is_asking_to_share()
-            || self.picture_chooser.is_some()
+            || self.screenshots.is_asking()
             || self.switcher.is_open()
             || self.lock_screen.is_some();
         let Some(permissions) = &mut self.permissions else {
@@ -968,15 +945,23 @@ impl RnomeShell {
     fn follow_sharing(&mut self, compositor: &mut Compositor) {
         let is_busy = self.dialog.is_some()
             || self.is_asking_permission()
-            || self.picture_chooser.is_some()
+            || self.screenshots.is_asking()
             || self.switcher.is_open()
             || self.lock_screen.is_some();
         let Some(sharing) = &mut self.sharing else {
             return;
         };
-        if sharing.follow(compositor, &self.apps, !is_busy) {
+        let has_question = sharing.follow(compositor, &self.apps, !is_busy);
+        let picture_request = sharing.next_picture_request(!is_busy && !has_question);
+        if has_question || picture_request.is_some() {
             self.menu = None;
+        }
+        if has_question {
             self.overview.hide();
+        }
+        self.screenshots.follow_programs();
+        if let Some(request) = picture_request {
+            self.screenshots.answer(compositor, request, self.pointer);
         }
     }
 
@@ -1147,11 +1132,8 @@ impl Shell for RnomeShell {
             dialog.refused(refusal);
         }
         let mut scene = Scene::default();
-        if let Some(chooser) = &self.picture_chooser {
-            let shade = self.background.shade(&self.painter);
-            self.chooser_picture
-                .paint(chooser, screen, &shade, &mut self.painter, &mut scene);
-        }
+        let shade = self.background.shade(&self.painter);
+        self.screenshots.paint(screen, &shade, &mut self.painter, &mut scene);
         self.level_popup.paint(screen, now, &mut self.painter, &mut scene);
         if let Some(dialog) = &self.dialog {
             let shade = self.background.shade(&self.painter);
@@ -1226,7 +1208,7 @@ impl Shell for RnomeShell {
     }
 
     fn has_keyboard(&self) -> bool {
-        let has_question = self.has_dialog() || self.picture_chooser.is_some();
+        let has_question = self.has_dialog() || self.screenshots.is_asking();
         has_question || self.overview.is_open() || self.menu.is_some() || self.switcher.is_open()
     }
 
@@ -1235,8 +1217,8 @@ impl Shell for RnomeShell {
         if self.lock_screen.is_some() {
             return true;
         }
-        if let Some(chooser) = &mut self.picture_chooser {
-            chooser.drag(position);
+        if self.screenshots.is_asking() {
+            self.screenshots.pointer_moved(position);
             return true;
         }
         if self.is_elsewhere(position) {
@@ -1257,13 +1239,8 @@ impl Shell for RnomeShell {
             lock_screen.ask();
             return true;
         }
-        if let Some(chooser) = &mut self.picture_chooser {
-            match (button, is_pressed) {
-                (MouseButton::Left, true) => chooser.press(position),
-                (MouseButton::Left, false) => chooser.release(),
-                (_, true) => self.picture_chooser = None,
-                (_, false) => {}
-            }
+        if self.screenshots.is_asking() {
+            self.screenshots.button(compositor, position, button, is_pressed);
             return true;
         }
         if self.is_elsewhere(position) && !self.has_dialog() {
@@ -1335,12 +1312,8 @@ impl Shell for RnomeShell {
             }
             return;
         }
-        if self.picture_chooser.is_some() {
-            match press.key {
-                Keysym::Escape => self.picture_chooser = None,
-                Keysym::Return | Keysym::KP_Enter | Keysym::space => self.take_chosen_picture(compositor),
-                _ => {}
-            }
+        if self.screenshots.is_asking() {
+            self.screenshots.key(compositor, press);
         } else if self.has_dialog() {
             match press.key {
                 Keysym::Escape => self.close_question(),
@@ -1399,9 +1372,8 @@ impl Shell for RnomeShell {
         }
     }
 
-    fn picture_taken(&mut self, compositor: &mut Compositor, picture: Picture) {
-        self.picture_saver
-            .save(picture, self.picture_area.take(), compositor.waker());
+    fn picture_taken(&mut self, compositor: &mut Compositor, picture: Option<Picture>) {
+        self.screenshots.taken(compositor, picture);
     }
 }
 

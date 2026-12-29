@@ -11,7 +11,7 @@ use super::{
     helper::{Helper, HelperMessage, HelperPlaces},
 };
 use crate::{
-    dialog_parts::{self, Confirm, PADDING, TITLE_HEIGHT, draw_frame},
+    dialog_parts::{self, Buttons, PADDING, TITLE_HEIGHT, draw_frame},
     notifications,
     painter::{Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
     prompt::{Entered, FIELD_SIZE, draw_field},
@@ -218,7 +218,7 @@ pub fn draw(content: &Content, painter: &mut Painter) -> Texture {
     let mut canvas = draw_frame(
         SIZE,
         title,
-        Confirm::ready(content.confirm_name),
+        Buttons::confirm(content.confirm_name),
         content.hovered,
         painter,
     );

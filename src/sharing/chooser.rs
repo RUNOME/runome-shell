@@ -5,7 +5,7 @@ use rtk::{Align, Canvas, Color, Point, Rect, Size, TextStyle, apps::AppSystem};
 
 use super::portal::Wish;
 use crate::{
-    dialog_parts::{self, BUTTON_HEIGHT, Confirm, PADDING, TITLE_HEIGHT, draw_frame},
+    dialog_parts::{self, BUTTON_HEIGHT, Buttons, PADDING, TITLE_HEIGHT, draw_frame},
     painter::{Cached, Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
     scene::Scene,
     targets::Target,
@@ -332,11 +332,11 @@ fn draw_scroll_bar(canvas: &mut Canvas, content: &Content, color: Color) {
 
 fn draw(content: &Content, painter: &mut Painter) -> Texture {
     let palette = painter.palette();
-    let confirm = Confirm {
-        name: "Share",
+    let buttons = Buttons {
         is_ready: content.is_ready,
+        ..Buttons::confirm("Share")
     };
-    let mut canvas = draw_frame(SIZE, "Share the Screen", confirm, content.hovered, painter);
+    let mut canvas = draw_frame(SIZE, "Share the Screen", buttons, content.hovered, painter);
     let top = Point::new(PADDING, PADDING + TITLE_HEIGHT + MESSAGE_SPACING);
     let message = Rect::new(top.x, top.y, GRID_SIZE.width, MESSAGE_HEIGHT);
     let style = TextStyle::new(TEXT_SIZE, palette.dim_text).align(Align::Center);

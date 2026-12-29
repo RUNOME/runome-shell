@@ -33,17 +33,22 @@ fn buttons(size: Size) -> [(Rect, Target); 2] {
     ]
 }
 
-/// The button that a dialog is about.
+/// The names of the two buttons.
 #[derive(Clone, Copy, Debug)]
-pub struct Confirm<'a> {
-    pub name: &'a str,
-    /// Whether it does something yet.
+pub struct Buttons<'a> {
+    pub cancel: &'a str,
+    pub confirm: &'a str,
+    /// Whether the confirm button does something yet.
     pub is_ready: bool,
 }
 
-impl<'a> Confirm<'a> {
-    pub fn ready(name: &'a str) -> Self {
-        Self { name, is_ready: true }
+impl<'a> Buttons<'a> {
+    pub fn confirm(confirm: &'a str) -> Self {
+        Self {
+            cancel: "Cancel",
+            confirm,
+            is_ready: true,
+        }
     }
 }
 
@@ -51,7 +56,7 @@ impl<'a> Confirm<'a> {
 pub fn draw_frame(
     size: Size,
     title: &str,
-    confirm: Confirm<'_>,
+    names: Buttons<'_>,
     hovered: Option<Target>,
     painter: &mut Painter,
 ) -> Canvas {
@@ -64,8 +69,8 @@ pub fn draw_frame(
     painter.text.draw(&mut canvas, title, title_rect, title_style);
     for (rect, target) in buttons(size) {
         let is_confirm = target == Target::DialogConfirm;
-        let label = if is_confirm { confirm.name } else { "Cancel" };
-        let is_main = is_confirm && confirm.is_ready;
+        let label = if is_confirm { names.confirm } else { names.cancel };
+        let is_main = is_confirm && names.is_ready;
         let is_hovered = hovered == Some(target) && (is_main || !is_confirm);
         draw_button(&mut canvas, painter, rect, label, is_main, is_hovered);
     }

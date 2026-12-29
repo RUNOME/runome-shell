@@ -10,6 +10,7 @@ use std::{
 use futures::{
     StreamExt,
     channel::{mpsc, oneshot},
+    future::{Either, select},
 };
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -17,7 +18,11 @@ use zbus::{
     Connection, ObjectServer, OwnedObjectPath, Type, as_variant::optional, connection, object_server::SignalEmitter,
 };
 
-use crate::permission::Wake;
+use super::{
+    access::{AccessPortal, AccessRequest},
+    picture_portal::PicturePortal,
+};
+use crate::{permission::Wake, screenshot::PictureRequest};
 
 const NAME: &str = "org.freedesktop.impl.portal.desktop.rnome-shell";
 const PATH: &str = "/org/freedesktop/portal/desktop";
@@ -26,8 +31,8 @@ const VERSION: u32 = 5;
 const SESSION_VERSION: u32 = 1;
 
 /// How a request ended, in the numbers of the portal.
-const CHOSEN: u32 = 0;
-const CANCELLED: u32 = 1;
+pub(super) const CHOSEN: u32 = 0;
+pub(super) const CANCELLED: u32 = 1;
 const FAILED: u32 = 2;
 
 /// The kinds of things to share, in the bits of the portal.
@@ -53,7 +58,6 @@ pub struct Wish {
 /// A program that waits until the user chose what to share.
 #[derive(Debug)]
 pub struct ShareRequest {
-    pub handle: String,
     pub session: String,
     pub app_id: String,
     pub wish: Wish,
@@ -73,8 +77,9 @@ pub struct ChosenStream {
 #[derive(Debug)]
 pub enum SharingEvent {
     Asked(ShareRequest),
-    /// The program with this handle no longer waits.
-    Withdrawn(String),
+    /// A program wants a picture or a color of the screen.
+    PictureAsked(PictureRequest),
+    AccessAsked(AccessRequest),
     /// The program looks no longer.
     SessionClosed(String),
     /// The stream with this number ended.
@@ -109,13 +114,13 @@ impl SessionCloser {
 }
 
 #[derive(Clone)]
-struct Reporter {
+pub(super) struct Reporter {
     events: Sender<SharingEvent>,
-    wake: Wake,
+    pub wake: Wake,
 }
 
 impl Reporter {
-    fn report(&self, event: SharingEvent) {
+    pub fn report(&self, event: SharingEvent) {
         if self.events.send(event).is_ok() {
             (self.wake)();
         }
@@ -173,16 +178,33 @@ struct Results {
 }
 
 /// Stands for one question, which the program can take back.
-struct RequestObject {
-    handle: String,
-    reporter: Reporter,
-}
+struct RequestObject(Mutex<Option<oneshot::Sender<()>>>);
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
 impl RequestObject {
     fn close(&self) {
-        self.reporter.report(SharingEvent::Withdrawn(self.handle.clone()));
+        // Without its sender the question ends.
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
+}
+
+/// Waits for an answer, and returns nothing when the user or the program closed the question.
+pub(super) async fn answered<T>(
+    server: &ObjectServer,
+    handle: &OwnedObjectPath,
+    wake: &Wake,
+    answer: oneshot::Receiver<T>,
+) -> zbus::fdo::Result<Option<T>> {
+    let (open, closed) = oneshot::channel();
+    server.at(handle, RequestObject(Mutex::new(Some(open)))).await?;
+    let answer = match select(answer, closed).await {
+        Either::Left((answer, _)) => answer.ok(),
+        Either::Right(_) => None,
+    };
+    // The desktop sees that nobody waits anymore.
+    wake();
+    server.remove::<RequestObject, _>(handle).await?;
+    Ok(answer)
 }
 
 /// Stands for everything one program sees.
@@ -291,23 +313,14 @@ impl ScreenCast {
         let Some(wish) = self.take_wish(&session_handle) else {
             return Ok((FAILED, Results::default()));
         };
-        let request = RequestObject {
-            handle: handle.to_string(),
-            reporter: self.reporter.clone(),
-        };
-        server.at(&handle, request).await?;
         let (answer, chosen) = oneshot::channel();
         self.reporter.report(SharingEvent::Asked(ShareRequest {
-            handle: handle.to_string(),
             session: session_handle.to_string(),
             app_id: app_id.to_owned(),
             wish,
             answer,
         }));
-        let chosen = chosen.await;
-        server.remove::<RequestObject, _>(&handle).await?;
-        // A question that was closed has no answer.
-        let Ok(chosen) = chosen else {
+        let Some(chosen) = answered(server, &handle, &self.reporter.wake, chosen).await? else {
             return Ok((CANCELLED, Results::default()));
         };
         Ok(match described(chosen).await {
@@ -358,8 +371,12 @@ pub fn start(events: Sender<SharingEvent>, wake: Wake) -> io::Result<SessionClos
 }
 
 async fn serve(screen_cast: ScreenCast, mut endings: mpsc::UnboundedReceiver<Ending>) -> zbus::Result<()> {
+    let access = AccessPortal(screen_cast.reporter.clone());
+    let pictures = PicturePortal(screen_cast.reporter.clone());
     let bus = connection::Builder::session()
         .serve_at(PATH, screen_cast)
+        .serve_at(PATH, pictures)
+        .serve_at(PATH, access)
         .name(NAME)
         .build()
         .await?;
