@@ -18,6 +18,7 @@ pub struct Background {
     square: Cached<(Look, Size)>,
     rounded: Cached<(Look, Size)>,
     backdrop: Cached<Look>,
+    shade: Cached<Look>,
 }
 
 /// Returns the rectangle a picture needs to cover an area without being stretched.
@@ -37,6 +38,7 @@ impl Background {
             square: Cached::default(),
             rounded: Cached::default(),
             backdrop: Cached::default(),
+            shade: Cached::default(),
         }
     }
 
@@ -62,13 +64,21 @@ impl Background {
     }
 
     pub fn backdrop(&mut self, painter: &Painter) -> Texture {
-        self.backdrop.get(painter.look, |_| {
-            let size = Size::new(1.0, 1.0);
-            let mut canvas = painter.canvas(size);
-            canvas.fill(Rect::from_size(size), OVERVIEW_COLOR);
-            Texture::new(&canvas)
-        })
+        self.backdrop.get(painter.look, |_| plain(OVERVIEW_COLOR, painter))
     }
+
+    /// Returns what darkens everything behind a question.
+    pub fn shade(&mut self, painter: &Painter) -> Texture {
+        self.shade.get(painter.look, |_| plain(Color::BLACK, painter))
+    }
+}
+
+/// Draws a small picture of one color, to be stretched over an area.
+fn plain(color: Color, painter: &Painter) -> Texture {
+    let size = Size::new(1.0, 1.0);
+    let mut canvas = painter.canvas(size);
+    canvas.fill(Rect::from_size(size), color);
+    Texture::new(&canvas)
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@ pub enum Target {
     DarkStyle,
     /// The button that shows or hides the ways to leave.
     PowerButton,
+    LockButton,
     Suspend,
     Leave(Ending),
     DialogCancel,

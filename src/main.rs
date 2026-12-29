@@ -4,6 +4,8 @@ mod app_system;
 mod background;
 mod end_dialog;
 mod layout;
+mod lock_screen;
+mod login;
 mod menus;
 mod overview;
 mod painter;
@@ -15,6 +17,7 @@ mod status;
 mod switcher;
 mod targets;
 mod title_bars;
+mod unlock;
 mod window_layout;
 
 use std::{env, path::PathBuf, process::ExitCode};
@@ -23,7 +26,7 @@ use rmutter::{Compositor, Display};
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 
-use crate::shell::RnomeShell;
+use crate::shell::{RnomeShell, Role};
 
 const HELP: &str = "rnome-shell, the RNOME desktop shell
 
@@ -98,8 +101,13 @@ fn main() -> ExitCode {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
-    let shell = RnomeShell::new(options.wallpaper.as_deref(), options.program, options.is_in_session);
-    let display = if options.is_nested || is_inside_desktop() {
+    let is_window = options.is_nested || is_inside_desktop();
+    let role = Role {
+        is_in_session: options.is_in_session,
+        owns_screen: !is_window,
+    };
+    let shell = RnomeShell::new(options.wallpaper.as_deref(), options.program, role);
+    let display = if is_window {
         let scale = options.scale.unwrap_or(1.0);
         Display::Window { scale }
     } else {

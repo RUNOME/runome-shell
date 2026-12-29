@@ -61,6 +61,7 @@ pub struct SystemContent {
     pub hovered: Option<Target>,
     /// The ways to leave, which are empty until the user asks for them.
     pub power_items: &'static [Target],
+    pub can_lock: bool,
 }
 
 /// Returns the ways to leave that work here.
@@ -205,6 +206,7 @@ struct SystemLayout {
     size: Size,
     battery: Rect,
     power: Rect,
+    lock: Rect,
     /// The area behind the ways to leave.
     power_list: Rect,
     dark_style: Rect,
@@ -226,6 +228,12 @@ fn system_layout(power_item_count: usize) -> SystemLayout {
         size: Size::new(SYSTEM_WIDTH, tile_y + TILE_HEIGHT + PADDING),
         battery: Rect::new(PADDING, PADDING, width / 2.0, BUTTON_SIZE),
         power_list: Rect::new(PADDING, list_y, width, list_height),
+        lock: Rect::new(
+            PADDING + width - BUTTON_SIZE * 2.0 - TILE_SPACING,
+            PADDING,
+            BUTTON_SIZE,
+            BUTTON_SIZE,
+        ),
         power: Rect::new(PADDING + width - BUTTON_SIZE, PADDING, BUTTON_SIZE, BUTTON_SIZE),
         network: Rect::new(PADDING, tile_y, tile_width, TILE_HEIGHT),
         dark_style: Rect::new(PADDING + tile_width + TILE_SPACING, tile_y, tile_width, TILE_HEIGHT),
@@ -281,6 +289,16 @@ fn draw_system(content: &SystemContent, places: &SystemLayout, painter: &mut Pai
         places.power,
         is_hovered,
     );
+    if content.can_lock {
+        let is_hovered = content.hovered == Some(Target::LockButton);
+        round_button(
+            &mut canvas,
+            painter,
+            "system-lock-screen-symbolic",
+            places.lock,
+            is_hovered,
+        );
+    }
     draw_power_list(&mut canvas, painter, content, places.power_list);
     let is_online = content.status.network != crate::status::Network::Offline;
     let network_name = match content.status.network {
@@ -362,13 +380,16 @@ impl Menus {
         scene: &mut Scene,
     ) {
         let places = system_layout(content.power_items.len());
-        let power_items = content.power_items;
+        let (power_items, can_lock) = (content.power_items, content.can_lock);
         let rect = menu_rect(button, places.size, screen_width);
         let texture = self
             .system
             .get(content, |content| draw_system(content, &places, painter));
         scene.picture(&texture, rect, 1.0);
         scene.target(places.power.translated(rect.x, rect.y), Target::PowerButton);
+        if can_lock {
+            scene.target(places.lock.translated(rect.x, rect.y), Target::LockButton);
+        }
         for (index, item) in power_items.iter().enumerate() {
             let row = power_row(places.power_list, index);
             scene.target(row.translated(rect.x, rect.y), *item);

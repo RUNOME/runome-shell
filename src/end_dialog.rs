@@ -1,7 +1,7 @@
 //! Asks before the user leaves, because programs lose what is not saved.
 
 use rmutter::Texture;
-use rtk::{Align, Canvas, Color, Point, Rect, Size, TextStyle, Weight};
+use rtk::{Align, Canvas, Point, Rect, Size, TextStyle, Weight};
 
 use crate::{
     painter::{Cached, Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
@@ -45,7 +45,6 @@ struct Content {
 #[derive(Default)]
 pub struct EndDialogPicture {
     dialog: Cached<Content>,
-    shade: Cached<()>,
 }
 
 impl EndDialog {
@@ -157,6 +156,7 @@ impl EndDialogPicture {
         dialog: &EndDialog,
         screen: Size,
         hovered: Option<Target>,
+        shade: &Texture,
         painter: &mut Painter,
         scene: &mut Scene,
     ) {
@@ -172,14 +172,8 @@ impl EndDialogPicture {
         for (button, target) in buttons() {
             scene.target(button.translated(rect.x, rect.y), target);
         }
-        let shade = self.shade.get((), |()| {
-            let one_point = Size::new(1.0, 1.0);
-            let mut canvas = painter.canvas(one_point);
-            canvas.fill(Rect::from_size(one_point), Color::from_rgb(0));
-            Texture::new(&canvas)
-        });
         // The shade covers everything, so nothing behind the dialog can be clicked.
-        scene.picture(&shade, Rect::from_size(screen), SHADE_OPACITY);
+        scene.picture(shade, Rect::from_size(screen), SHADE_OPACITY);
         scene.target(Rect::from_size(screen), Target::Surface);
     }
 }

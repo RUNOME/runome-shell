@@ -10,13 +10,15 @@ use rmutter::{
     Actor, Compositor, Insets, KeyPress, Keysym, MouseButton, Shell, ShellAction, Texture, TitleBar, WindowId,
 };
 use rtk::{Point, Rect, Size};
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::{
     app_system::AppSystem,
     background::Background,
     end_dialog::{EndDialog, EndDialogPicture},
     layout::{PANEL_HEIGHT, stage},
+    lock_screen::{LockScreen, Surroundings},
+    login::{LoginEvent, LoginWatch},
     menus::{CalendarContent, Menu, Menus, SystemContent, power_items},
     overview::{Overview, OverviewContext},
     painter::{Cached, Look, Painter},
@@ -27,11 +29,23 @@ use crate::{
     switcher::{Switcher, SwitcherItem},
     targets::{Target, Targets},
     title_bars::TitleBars,
+    unlock::Unlocker,
 };
 
+/// How long nobody uses the computer before the screen locks.
+const LOCK_AFTER: Duration = Duration::from_secs(5 * SECONDS_PER_MINUTE);
 /// How often the battery and network are read.
 const STATUS_INTERVAL: Duration = Duration::from_secs(10);
 const SECONDS_PER_MINUTE: u64 = 60;
+
+/// What this shell is in charge of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Role {
+    /// Whether the session program started this shell.
+    pub is_in_session: bool,
+    /// Whether this is the desktop of the computer and not a window on another one.
+    pub owns_screen: bool,
+}
 
 pub struct RnomeShell {
     painter: Painter,
@@ -52,8 +66,12 @@ pub struct RnomeShell {
     /// The question that waits for an answer.
     dialog: Option<EndDialog>,
     dialog_picture: EndDialogPicture,
-    /// Whether the session program started this shell.
-    is_in_session: bool,
+    role: Role,
+    /// Shown while the desktop is locked.
+    lock_screen: Option<LockScreen>,
+    /// None when passwords cannot be checked, so the desktop never locks.
+    unlocker: Option<Unlocker>,
+    login: Option<LoginWatch>,
     session: Option<SessionLink>,
     /// A program to start with the desktop.
     program: Vec<String>,
@@ -69,7 +87,7 @@ pub struct RnomeShell {
 }
 
 impl RnomeShell {
-    pub fn new(wallpaper: Option<&Path>, program: Vec<String>, is_in_session: bool) -> Self {
+    pub fn new(wallpaper: Option<&Path>, program: Vec<String>, role: Role) -> Self {
         Self {
             painted_at: Instant::now(),
             painter: Painter::new(),
@@ -88,7 +106,10 @@ impl RnomeShell {
             is_power_open: false,
             dialog: None,
             dialog_picture: EndDialogPicture::default(),
-            is_in_session,
+            role,
+            lock_screen: None,
+            unlocker: Unlocker::find(),
+            login: None,
             session: None,
             program,
             month: ZonedDateTime::now().date(),
@@ -142,8 +163,13 @@ impl RnomeShell {
                 let content = SystemContent {
                     look,
                     status: self.status,
-                    hovered: hovered
-                        .filter(|target| matches!(target, Target::PowerButton | Target::Suspend | Target::Leave(_))),
+                    hovered: hovered.filter(|target| {
+                        matches!(
+                            target,
+                            Target::PowerButton | Target::LockButton | Target::Suspend | Target::Leave(_)
+                        )
+                    }),
+                    can_lock: self.unlocker.is_some(),
                     power_items: if self.is_power_open {
                         power_items(self.session.is_some())
                     } else {
@@ -234,6 +260,7 @@ impl RnomeShell {
             Target::NextMonth => self.month = self.month.first_of_month().saturating_add(1.month()),
             Target::DarkStyle => self.painter.look.scheme = self.painter.look.scheme.toggled(),
             Target::PowerButton => self.is_power_open = !self.is_power_open,
+            Target::LockButton => self.lock(compositor),
             Target::Suspend => {
                 self.menu = None;
                 if let Some(session) = &self.session {
@@ -258,6 +285,83 @@ impl RnomeShell {
             Target::App(app) => self.launch(compositor, app),
             Target::GridPage(page) => self.overview.show_page(page),
             Target::Surface | Target::Search => {}
+        }
+    }
+
+    fn lock(&mut self, compositor: &mut Compositor) {
+        if self.unlocker.is_none() || self.lock_screen.is_some() {
+            return;
+        }
+        self.menu = None;
+        self.dialog = None;
+        self.switcher.finish();
+        self.lock_screen = Some(LockScreen::new());
+        compositor.lock();
+    }
+
+    fn unlock(&mut self, compositor: &mut Compositor) {
+        if self.lock_screen.take().is_some() {
+            compositor.unlock();
+            if let Some(login) = &self.login {
+                login.lock_changed(false);
+            }
+        }
+    }
+
+    /// Locks or unlocks when the login manager, the password check or the time says so.
+    fn follow_lock(&mut self, compositor: &mut Compositor) {
+        while let Some(event) = self.login.as_ref().and_then(LoginWatch::event) {
+            match event {
+                LoginEvent::Lock if self.lock_screen.is_some() => self.report_locked(),
+                LoginEvent::Lock => self.lock(compositor),
+                LoginEvent::Unlock => self.unlock(compositor),
+            }
+        }
+        let answer = self.unlocker.as_ref().and_then(Unlocker::answer);
+        let is_open = match (&mut self.lock_screen, answer) {
+            (Some(screen), Some(answer)) => screen.answered(answer),
+            _ => false,
+        };
+        if is_open {
+            self.unlock(compositor);
+        }
+        if self.role.owns_screen && self.lock_screen.is_none() && compositor.idle_time() >= LOCK_AFTER {
+            self.lock(compositor);
+        }
+    }
+
+    fn report_locked(&self) {
+        if let Some(login) = &self.login {
+            login.lock_changed(true);
+        }
+    }
+
+    fn paint_lock_screen(&mut self, compositor: &Compositor, screen: Size, clock: &ZonedDateTime) -> Vec<Actor> {
+        let mut scene = Scene::default();
+        if let Some(lock_screen) = &mut self.lock_screen {
+            let wallpaper = self.background.wallpaper(screen, false, &self.painter);
+            let shade = self.background.shade(&self.painter);
+            let around = Surroundings {
+                screen,
+                now: clock,
+                is_caps_lock_on: compositor.is_caps_lock_on(),
+                wallpaper: &wallpaper,
+                shade: &shade,
+            };
+            lock_screen.paint(&around, &mut self.painter, &mut scene);
+        }
+        self.targets = scene.targets;
+        scene.actors
+    }
+
+    /// Returns when the screen has to be painted again even if nothing happens.
+    fn next_paint(&self, compositor: &Compositor, clock: &ZonedDateTime) -> Duration {
+        let until_lock = LOCK_AFTER.saturating_sub(compositor.idle_time());
+        let may_lock = self.role.owns_screen && self.lock_screen.is_none() && !until_lock.is_zero();
+        if may_lock {
+            until_next_minute(clock).min(until_lock)
+        } else {
+            until_next_minute(clock)
         }
     }
 
@@ -361,7 +465,16 @@ fn until_next_minute(now: &ZonedDateTime) -> Duration {
 
 impl Shell for RnomeShell {
     fn started(&mut self, compositor: &mut Compositor) {
-        if self.is_in_session {
+        if self.unlocker.is_none() {
+            warn!("The screen cannot lock because rnome-unlock is not installed");
+        }
+        if self.role.owns_screen {
+            match LoginWatch::start(compositor.waker()) {
+                Ok(login) => self.login = Some(login),
+                Err(error) => error!(%error, "Could not follow the login manager"),
+            }
+        }
+        if self.role.is_in_session {
             match SessionLink::start(compositor.waker()) {
                 Ok(session) => {
                     session.report_ready(compositor.program_variables());
@@ -388,14 +501,24 @@ impl Shell for RnomeShell {
         self.painter.look.scale = scale;
         self.refresh_status(now);
         self.title_bars.keep(|id| compositor.window(id).is_some());
+        let was_locked = self.lock_screen.is_some();
+        self.follow_lock(compositor);
+        compositor.redraw_after(self.next_paint(compositor, &clock));
+        if self.lock_screen.is_some() {
+            if !was_locked {
+                self.report_locked();
+            }
+            return self.paint_lock_screen(compositor, screen, &clock);
+        }
         let refusal = self.session.as_ref().and_then(SessionLink::refusal);
         if let Some((dialog, refusal)) = self.dialog.as_mut().zip(refusal) {
             dialog.refused(refusal);
         }
         let mut scene = Scene::default();
         if let Some(dialog) = &self.dialog {
+            let shade = self.background.shade(&self.painter);
             self.dialog_picture
-                .paint(dialog, screen, self.hovered, &mut self.painter, &mut scene);
+                .paint(dialog, screen, self.hovered, &shade, &mut self.painter, &mut scene);
         }
         self.switcher.paint(screen, &mut self.painter, &mut scene);
         if self.overview.is_open() || !compositor.has_fullscreen_window() {
@@ -411,7 +534,6 @@ impl Shell for RnomeShell {
         };
         self.overview.paint(screen, &mut context, &mut self.painter, &mut scene);
         self.targets = scene.targets;
-        compositor.redraw_after(until_next_minute(&clock));
         scene.actors
     }
 
@@ -430,11 +552,19 @@ impl Shell for RnomeShell {
     }
 
     fn pointer_moved(&mut self, _compositor: &mut Compositor, position: Point) -> bool {
+        if self.lock_screen.is_some() {
+            return true;
+        }
         self.hovered = self.targets.at(position);
         self.hovered.is_some() || self.has_keyboard()
     }
 
     fn button(&mut self, compositor: &mut Compositor, position: Point, button: MouseButton, is_pressed: bool) -> bool {
+        if let Some(lock_screen) = &mut self.lock_screen {
+            self.pressed = None;
+            lock_screen.ask();
+            return true;
+        }
         let target = self.targets.at(position);
         let is_ours = target.is_some() || self.has_keyboard();
         if is_pressed {
@@ -448,6 +578,7 @@ impl Shell for RnomeShell {
                         | Target::NextMonth
                         | Target::DarkStyle
                         | Target::PowerButton
+                        | Target::LockButton
                         | Target::Suspend
                         | Target::Leave(_)
                         | Target::Clock
@@ -486,6 +617,13 @@ impl Shell for RnomeShell {
     }
 
     fn key(&mut self, compositor: &mut Compositor, press: KeyPress) {
+        if let Some(lock_screen) = &mut self.lock_screen {
+            let password = lock_screen.key(press);
+            if let Some((password, unlocker)) = password.zip(self.unlocker.as_ref()) {
+                unlocker.check(password, compositor.waker());
+            }
+            return;
+        }
         if self.dialog.is_some() {
             match press.key {
                 Keysym::Escape => self.dialog = None,
@@ -512,6 +650,7 @@ impl Shell for RnomeShell {
         }
         match action {
             ShellAction::ToggleOverview => self.toggle_overview(stage::WINDOWS),
+            ShellAction::Lock => self.lock(compositor),
             ShellAction::ToggleAppGrid => self.toggle_overview(stage::APPS),
             ShellAction::SwitchWindows { is_backward } if self.switcher.is_open() => self.switcher.step(is_backward),
             ShellAction::SwitchWindows { is_backward } => {
@@ -539,7 +678,7 @@ mod tests {
 
     #[test]
     fn an_animation_that_ends_after_painting_gets_a_last_frame() {
-        let mut shell = RnomeShell::new(None, Vec::new(), false);
+        let mut shell = RnomeShell::new(None, Vec::new(), Role::default());
         shell.overview.show(stage::DESKTOP);
         shell.painted_at = Instant::now();
         std::thread::sleep(LONGER_THAN_ANIMATIONS);
