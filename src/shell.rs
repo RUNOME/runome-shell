@@ -1340,7 +1340,13 @@ impl Shell for RnomeShell {
     }
 
     fn finger_down(&mut self, compositor: &mut Compositor, finger: Finger, position: Point) -> bool {
-        self.press_keyboard(compositor, Presser::Finger(finger), position)
+        if self.press_keyboard(compositor, Presser::Finger(finger), position) {
+            return true;
+        }
+        if self.targets.at(position).is_none() && !self.has_keyboard() {
+            self.keyboard.text_touched();
+        }
+        false
     }
 
     fn finger_up(&mut self, compositor: &mut Compositor, finger: Finger) {

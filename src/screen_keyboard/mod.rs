@@ -173,7 +173,12 @@ impl ScreenKeyboard {
         Vec::new()
     }
 
-    /// Comes back after the user hid it and went to the text again.
+    /// Comes back after the user hid it and touched the text again.
+    pub fn text_touched(&mut self) {
+        self.is_open |= self.need.is_offered && self.need.is_typing;
+    }
+
+    /// Appears because the user wants to type in the desktop itself.
     pub fn invite(&mut self) {
         if self.need.is_offered {
             self.is_open = true;
@@ -432,6 +437,17 @@ mod tests {
         assert!(keyboard.follow(SCREEN, Need::default()).is_empty());
         assert!(keyboard.follow(SCREEN, TYPING).is_empty());
         assert!(keyboard.is_open());
+    }
+
+    #[test]
+    fn touching_the_text_brings_it_back() {
+        let mut keyboard = open_keyboard();
+        tap(&mut keyboard, Key::Hide);
+        keyboard.text_touched();
+        assert!(keyboard.is_open());
+        assert!(keyboard.follow(SCREEN, Need::default()).is_empty());
+        keyboard.text_touched();
+        assert!(!keyboard.is_open(), "there is no text");
     }
 
     #[test]
