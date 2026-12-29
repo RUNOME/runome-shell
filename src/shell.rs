@@ -47,11 +47,14 @@ pub struct RnomeShell {
     screen: Size,
     /// Wheel movement that did not add up to a notch yet.
     scroll_rest: f64,
+    /// The moment the last frame shows.
+    painted_at: Instant,
 }
 
 impl RnomeShell {
     pub fn new(wallpaper: Option<&Path>) -> Self {
         Self {
+            painted_at: Instant::now(),
             painter: Painter::new(),
             apps: AppSystem::load(),
             background: Background::new(wallpaper),
@@ -310,6 +313,7 @@ impl Shell for RnomeShell {
     fn paint(&mut self, compositor: &mut Compositor, screen: Size, scale: f32) -> Vec<Actor> {
         let now = Instant::now();
         let clock = ZonedDateTime::now();
+        self.painted_at = now;
         self.screen = screen;
         self.painter.look.scale = scale;
         self.refresh_status(now);
@@ -333,7 +337,8 @@ impl Shell for RnomeShell {
     }
 
     fn is_animating(&self) -> bool {
-        self.overview.is_animating(Instant::now())
+        // The time now would miss the last step of an animation that ended after the frame was painted.
+        self.overview.is_animating(self.painted_at)
     }
 
     fn has_keyboard(&self) -> bool {
@@ -427,5 +432,23 @@ impl Shell for RnomeShell {
                 self.overview.scroll_to_workspace(compositor.workspaces().active());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LONGER_THAN_ANIMATIONS: Duration = Duration::from_millis(600);
+
+    #[test]
+    fn an_animation_that_ends_after_painting_gets_a_last_frame() {
+        let mut shell = RnomeShell::new(None);
+        shell.overview.show(stage::DESKTOP);
+        shell.painted_at = Instant::now();
+        std::thread::sleep(LONGER_THAN_ANIMATIONS);
+        assert!(shell.is_animating());
+        shell.painted_at = Instant::now();
+        assert!(!shell.is_animating());
     }
 }

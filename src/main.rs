@@ -16,7 +16,7 @@ mod window_layout;
 
 use std::{env, path::PathBuf, process::ExitCode};
 
-use rmutter::Compositor;
+use rmutter::{Compositor, Display};
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 
@@ -28,9 +28,10 @@ Usage: rnome-shell [options] [-- program arguments...]
 
   --wallpaper FILE  Show a picture behind the windows
   --scale NUMBER    Draw everything larger, such as 1.25 or 2
+  --nested          Run in a window even if no other desktop is found
   --help            Show this text
 
-The desktop runs in a window of the desktop you are using now.";
+The desktop runs in a window when another desktop is running, and on the whole screen otherwise.";
 
 const SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.5..=4.0;
 
@@ -40,6 +41,7 @@ struct Options {
     scale: Option<f64>,
     /// A program to start with the desktop.
     program: Vec<String>,
+    is_nested: bool,
     is_help: bool,
 }
 
@@ -49,6 +51,7 @@ fn parse_options(arguments: impl IntoIterator<Item = String>) -> Result<Options,
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--help" | "-h" => options.is_help = true,
+            "--nested" => options.is_nested = true,
             "--wallpaper" => {
                 let file = arguments.next().ok_or("--wallpaper needs a file")?;
                 options.wallpaper = Some(file.into());
@@ -63,6 +66,13 @@ fn parse_options(arguments: impl IntoIterator<Item = String>) -> Result<Options,
         }
     }
     Ok(options)
+}
+
+/// Returns whether another desktop is running that can show a window.
+fn is_inside_desktop() -> bool {
+    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
+        .iter()
+        .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
 fn main() -> ExitCode {
@@ -83,8 +93,13 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let shell = RnomeShell::new(options.wallpaper.as_deref());
-    let scale = options.scale.unwrap_or(1.0);
-    let result = Compositor::run_nested(Box::new(shell), scale, |compositor| {
+    let display = if options.is_nested || is_inside_desktop() {
+        let scale = options.scale.unwrap_or(1.0);
+        Display::Window { scale }
+    } else {
+        Display::Screen { scale: options.scale }
+    };
+    let result = Compositor::run(Box::new(shell), display, |compositor| {
         compositor.launch(&options.program);
     });
     match result {
