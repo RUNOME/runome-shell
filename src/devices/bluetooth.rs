@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use zbus::{Connection, OwnedVariant, fdo::ObjectManagerProxy};
 
-use super::system_link::SystemService;
+use crate::service_link::{Bus, Service};
 
 const ADAPTER: &str = "org.bluez.Adapter1";
 const DEVICE: &str = "org.bluez.Device1";
@@ -34,7 +34,8 @@ fn is_set(properties: &Properties, name: &str) -> bool {
         .is_some_and(|value| value.downcast_ref::<bool>().unwrap_or(false))
 }
 
-impl SystemService for Bluetooth {
+impl Service for Bluetooth {
+    const BUS: Bus = Bus::Computer;
     const BUS_NAME: &'static str = "org.bluez";
     const WATCHED_PATH: Option<&'static str> = None;
     type State = BluetoothState;

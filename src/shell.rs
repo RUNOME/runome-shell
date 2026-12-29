@@ -27,7 +27,9 @@ use crate::{
     painter::{Cached, Look, Painter},
     panel::{Notice, Panel, PanelContent, clock_text},
     scene::Scene,
+    service_link::ServiceLink,
     session::{Ending, SessionLink},
+    settings::{Settings, SettingsService},
     status::Status,
     switcher::{Switcher, SwitcherItem},
     system_menu::{self, SystemContent, SystemMenu, power_items, slider_level},
@@ -36,8 +38,6 @@ use crate::{
     unlock::Unlocker,
 };
 
-/// How long nobody uses the computer before the screen locks.
-const LOCK_AFTER: Duration = Duration::from_secs(5 * SECONDS_PER_MINUTE);
 /// How often the battery and network are read.
 const STATUS_INTERVAL: Duration = Duration::from_secs(10);
 /// How much one press of a key changes the volume or brightness.
@@ -77,6 +77,11 @@ pub struct RnomeShell {
     dialog: Option<EndDialog>,
     dialog_picture: EndDialogPicture,
     role: Role,
+    /// None when its thread could not start, and the defaults apply.
+    settings_link: Option<ServiceLink<SettingsService>>,
+    settings: Settings,
+    /// Whether a wallpaper was given at the start, which wins over the setting.
+    has_own_wallpaper: bool,
     /// Shown while the desktop is locked.
     lock_screen: Option<LockScreen>,
     /// None when passwords cannot be checked, so the desktop never locks.
@@ -124,6 +129,9 @@ impl RnomeShell {
             dialog: None,
             dialog_picture: EndDialogPicture::default(),
             role,
+            settings_link: None,
+            settings: Settings::default(),
+            has_own_wallpaper: wallpaper.is_some(),
             lock_screen: None,
             unlocker: Unlocker::find(),
             login: None,
@@ -276,6 +284,40 @@ impl RnomeShell {
             }
             _ => {}
         }
+    }
+
+    /// Changes the style at once and asks the settings to remember it.
+    fn toggle_scheme(&mut self) {
+        let scheme = self.painter.look.scheme.toggled();
+        self.painter.look.scheme = scheme;
+        if let Some(link) = &self.settings_link {
+            link.request(scheme);
+        }
+    }
+
+    fn follow_settings(&mut self) {
+        let Some(link) = &mut self.settings_link else {
+            return;
+        };
+        if !link.has_changed() {
+            return;
+        }
+        // The last settings stay when the service stops.
+        let Some(settings) = link.state().clone() else {
+            return;
+        };
+        self.settings = settings;
+        self.painter.look.scheme = self.settings.scheme;
+        if !self.has_own_wallpaper {
+            self.background.set_file(self.settings.wallpaper.as_deref());
+        }
+    }
+
+    /// Returns the time until the screen locks by itself, or nothing when it does not.
+    fn until_lock(&self, compositor: &Compositor) -> Option<Duration> {
+        let may_lock = self.role.owns_screen && self.lock_screen.is_none() && self.unlocker.is_some();
+        let lock_after = self.settings.lock_after().filter(|_| may_lock)?;
+        Some(lock_after.saturating_sub(compositor.idle_time()))
     }
 
     fn refresh_status(&mut self, now: Instant) {
@@ -539,7 +581,7 @@ impl RnomeShell {
             Target::SystemMenu => self.toggle_menu(Menu::System),
             Target::PreviousMonth => self.month = self.month.first_of_month().saturating_sub(1.month()),
             Target::NextMonth => self.month = self.month.first_of_month().saturating_add(1.month()),
-            Target::DarkStyle => self.painter.look.scheme = self.painter.look.scheme.toggled(),
+            Target::DarkStyle => self.toggle_scheme(),
             Target::MuteSpeaker | Target::Wireless | Target::Bluetooth | Target::PowerMode => {
                 self.toggle_device(target)
             }
@@ -614,7 +656,7 @@ impl RnomeShell {
         if is_open {
             self.unlock(compositor);
         }
-        if self.role.owns_screen && self.lock_screen.is_none() && compositor.idle_time() >= LOCK_AFTER {
+        if self.until_lock(compositor) == Some(Duration::ZERO) {
             self.lock(compositor);
         }
     }
@@ -647,11 +689,9 @@ impl RnomeShell {
 
     /// Returns when the screen has to be painted again even if nothing happens.
     fn next_paint(&self, compositor: &Compositor, clock: &ZonedDateTime) -> Duration {
-        let until_lock = LOCK_AFTER.saturating_sub(compositor.idle_time());
-        let may_lock = self.role.owns_screen && self.lock_screen.is_none() && !until_lock.is_zero();
         let until_banner_ends = self.tray.until_change(self.painted_at);
         let until_popup_ends = self.level_popup.until_change(self.painted_at);
-        [may_lock.then_some(until_lock), until_banner_ends, until_popup_ends]
+        [self.until_lock(compositor), until_banner_ends, until_popup_ends]
             .into_iter()
             .flatten()
             .fold(until_next_minute(clock), Duration::min)
@@ -775,6 +815,10 @@ impl Shell for RnomeShell {
                 Err(error) => error!(%error, "Could not talk to the session"),
             }
         }
+        match ServiceLink::start(compositor.waker()) {
+            Ok(link) => self.settings_link = Some(link),
+            Err(error) => error!(%error, "Could not follow the settings"),
+        }
         match Devices::start(&compositor.waker()) {
             Ok(devices) => self.devices = Some(devices),
             Err(error) => error!(%error, "Could not follow the devices"),
@@ -799,6 +843,7 @@ impl Shell for RnomeShell {
         self.painted_at = now;
         self.screen = screen;
         self.painter.look.scale = scale;
+        self.follow_settings();
         self.refresh_status(now);
         self.title_bars.keep(|id| compositor.window(id).is_some());
         let was_locked = self.lock_screen.is_some();

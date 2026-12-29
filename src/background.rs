@@ -1,6 +1,6 @@
 //! The wallpaper and what is behind the overview.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rmutter::Texture;
 use rtk::Pixmap;
@@ -15,6 +15,7 @@ const OVERVIEW_COLOR: Color = Color::from_rgb(0x26_26_2a);
 
 pub struct Background {
     picture: Option<Pixmap>,
+    file: Option<PathBuf>,
     square: Cached<(Look, Size)>,
     rounded: Cached<(Look, Size)>,
     backdrop: Cached<Look>,
@@ -35,10 +36,18 @@ impl Background {
     pub fn new(file: Option<&Path>) -> Self {
         Self {
             picture: file.and_then(load_bitmap),
+            file: file.map(Path::to_owned),
             square: Cached::default(),
             rounded: Cached::default(),
             backdrop: Cached::default(),
             shade: Cached::default(),
+        }
+    }
+
+    /// Changes the picture unless it is already in use.
+    pub fn set_file(&mut self, file: Option<&Path>) {
+        if self.file.as_deref() != file {
+            *self = Self::new(file);
         }
     }
 

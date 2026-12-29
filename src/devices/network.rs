@@ -2,7 +2,7 @@
 
 use zbus::{Connection, OwnedObjectPath};
 
-use super::system_link::SystemService;
+use crate::service_link::{Bus, Service};
 
 #[zbus::proxy(
     interface = "org.freedesktop.NetworkManager",
@@ -74,7 +74,8 @@ async fn network_name(bus: &Connection, manager: &NetworkManagerProxy<'_>) -> zb
     Ok(None)
 }
 
-impl SystemService for WirelessNetwork {
+impl Service for WirelessNetwork {
+    const BUS: Bus = Bus::Computer;
     const BUS_NAME: &'static str = "org.freedesktop.NetworkManager";
     const WATCHED_PATH: Option<&'static str> = Some("/org/freedesktop/NetworkManager");
     type State = WirelessState;

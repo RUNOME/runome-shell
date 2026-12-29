@@ -1,4 +1,4 @@
-//! Follows a service of the computer and passes on what the user wants from it.
+//! Follows a service on a message bus and passes on what the user wants from it.
 
 use std::{
     future::Future,
@@ -17,8 +17,18 @@ use rmutter::Waker;
 use tracing::{debug, warn};
 use zbus::{Connection, MatchRule, MessageStream, fdo::DBusProxy, message::Type};
 
-/// One service on the system bus.
-pub trait SystemService: 'static {
+/// Who a service works for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bus {
+    /// All users of the computer.
+    Computer,
+    /// The user who is logged in.
+    Session,
+}
+
+/// A program that keeps some state and changes it on request.
+pub trait Service: 'static {
+    const BUS: Bus;
     const BUS_NAME: &'static str;
     /// The object whose signals mean that something changed, or none for every object.
     const WATCHED_PATH: Option<&'static str>;
@@ -30,13 +40,13 @@ pub trait SystemService: 'static {
     fn apply(bus: &Connection, request: &Self::Request) -> impl Future<Output = zbus::Result<()>>;
 }
 
-pub struct SystemLink<S: SystemService> {
+pub struct ServiceLink<S: Service> {
     state: S::State,
     states: Receiver<S::State>,
     requests: UnboundedSender<S::Request>,
 }
 
-impl<S: SystemService> SystemLink<S> {
+impl<S: Service> ServiceLink<S> {
     pub fn start(waker: Waker) -> io::Result<Self> {
         let (sender, states) = channel();
         let (requests, received) = unbounded();
@@ -44,11 +54,14 @@ impl<S: SystemService> SystemLink<S> {
             .name(S::BUS_NAME.rsplit('.').next().unwrap_or_default().to_owned())
             .spawn(move || {
                 let followed = zbus::block_on(async {
-                    let bus = Connection::system().await?;
+                    let bus = match S::BUS {
+                        Bus::Computer => Connection::system().await?,
+                        Bus::Session => Connection::session().await?,
+                    };
                     follow::<S>(&bus, received, &sender, || waker.wake()).await
                 });
                 if let Err(error) = followed {
-                    warn!(%error, service = S::BUS_NAME, "The system menu does not follow a service");
+                    warn!(%error, service = S::BUS_NAME, "The desktop does not follow a service");
                 }
             })?;
         Ok(Self {
@@ -62,10 +75,19 @@ impl<S: SystemService> SystemLink<S> {
         &self.state
     }
 
+    /// Takes in the last change.
     pub fn refresh(&mut self) {
-        if let Some(state) = self.states.try_iter().last() {
+        self.has_changed();
+    }
+
+    /// Takes in the last change and returns whether there was one.
+    pub fn has_changed(&mut self) -> bool {
+        let last = self.states.try_iter().last();
+        let has_changed = last.is_some();
+        if let Some(state) = last {
             self.state = state;
         }
+        has_changed
     }
 
     pub fn request(&self, request: S::Request) {
@@ -81,7 +103,7 @@ enum Event<R> {
 }
 
 /// Reads the state unless the service does not run, since asking would start it.
-async fn read_if_running<S: SystemService>(bus: &Connection, names: &DBusProxy<'_>) -> zbus::Result<S::State> {
+async fn read_if_running<S: Service>(bus: &Connection, names: &DBusProxy<'_>) -> zbus::Result<S::State> {
     if !names.name_has_owner(S::BUS_NAME.try_into()?).await? {
         return Ok(S::State::default());
     }
@@ -91,7 +113,7 @@ async fn read_if_running<S: SystemService>(bus: &Connection, names: &DBusProxy<'
     }))
 }
 
-async fn follow<S: SystemService>(
+async fn follow<S: Service>(
     bus: &Connection,
     requests: UnboundedReceiver<S::Request>,
     states: &Sender<S::State>,

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use zbus::{Connection, OwnedVariant};
 
-use super::system_link::SystemService;
+use crate::service_link::{Bus, Service};
 
 #[zbus::proxy(
     interface = "org.freedesktop.UPower.PowerProfiles",
@@ -76,7 +76,8 @@ impl PowerModeState {
 
 pub struct PowerModes;
 
-impl SystemService for PowerModes {
+impl Service for PowerModes {
+    const BUS: Bus = Bus::Computer;
     const BUS_NAME: &'static str = "org.freedesktop.UPower.PowerProfiles";
     const WATCHED_PATH: Option<&'static str> = None;
     type State = PowerModeState;

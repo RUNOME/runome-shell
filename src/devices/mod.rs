@@ -6,9 +6,10 @@ pub mod network;
 pub mod players;
 pub mod power_mode;
 pub mod sound;
-mod system_link;
 
 use rmutter::Waker;
+
+use crate::service_link::ServiceLink;
 
 use bluetooth::Bluetooth;
 use brightness::Brightness;
@@ -16,16 +17,15 @@ use network::WirelessNetwork;
 use players::Players;
 use power_mode::PowerModes;
 use sound::Sound;
-use system_link::SystemLink;
 
 /// Everything the system menu and the media keys change.
 pub struct Devices {
     pub sound: Sound,
     pub brightness: Brightness,
     pub players: Players,
-    pub network: SystemLink<WirelessNetwork>,
-    pub bluetooth: SystemLink<Bluetooth>,
-    pub power_mode: SystemLink<PowerModes>,
+    pub network: ServiceLink<WirelessNetwork>,
+    pub bluetooth: ServiceLink<Bluetooth>,
+    pub power_mode: ServiceLink<PowerModes>,
 }
 
 impl Devices {
@@ -34,9 +34,9 @@ impl Devices {
             sound: Sound::start(waker.clone())?,
             brightness: Brightness::start()?,
             players: Players::start()?,
-            network: SystemLink::start(waker.clone())?,
-            bluetooth: SystemLink::start(waker.clone())?,
-            power_mode: SystemLink::start(waker.clone())?,
+            network: ServiceLink::start(waker.clone())?,
+            bluetooth: ServiceLink::start(waker.clone())?,
+            power_mode: ServiceLink::start(waker.clone())?,
         })
     }
 
