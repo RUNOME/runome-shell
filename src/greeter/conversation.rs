@@ -239,7 +239,7 @@ mod tests {
                     full_name: name.to_uppercase(),
                 })
                 .into(),
-            desktops: ["rnome", "sway"]
+            desktops: ["runome", "sway"]
                 .map(|id| Desktop {
                     id: id.to_owned(),
                     name: id.to_owned(),
@@ -273,7 +273,7 @@ mod tests {
         assert_eq!(conversation.title(), "ZOE");
         conversation.key(press(Keysym::Escape));
         conversation.key(press(Keysym::Up));
-        assert_eq!(conversation.key(press(Keysym::Return)), begin("amy", "rnome"));
+        assert_eq!(conversation.key(press(Keysym::Return)), begin("amy", "runome"));
     }
 
     #[test]
@@ -286,7 +286,7 @@ mod tests {
         let answer = conversation.key(press(Keysym::Return));
         assert_eq!(answer, Some(FromGreeter::Answer(Zeroizing::new("wröng".to_owned()))));
         let again = conversation.told(ToGreeter::Refused("No".to_owned()));
-        assert_eq!(again, begin("amy", "rnome"));
+        assert_eq!(again, begin("amy", "runome"));
         assert_eq!(conversation.message, "No");
         // Without an answer in between, a broken login rule must not start over forever.
         assert_eq!(conversation.told(ToGreeter::Refused("No".to_owned())), None);
@@ -304,7 +304,7 @@ mod tests {
             "an empty name is not sent"
         );
         type_text(&mut conversation, " bob ");
-        assert_eq!(conversation.key(press(Keysym::Return)), begin("bob", "rnome"));
+        assert_eq!(conversation.key(press(Keysym::Return)), begin("bob", "runome"));
         assert_eq!(conversation.title(), "bob");
         conversation.told(password_question());
         assert_eq!(conversation.use_desktop(1), begin("bob", "sway"));

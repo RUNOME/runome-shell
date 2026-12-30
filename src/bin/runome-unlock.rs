@@ -18,7 +18,7 @@ const WRONG_PASSWORD: u8 = 1;
 const COULD_NOT_CHECK: u8 = 2;
 const MAX_PASSWORD_BYTES: u64 = 4096;
 /// The rules made for this program, which an installed copy brings along.
-const OWN_SERVICE: &str = "rnome-unlock";
+const OWN_SERVICE: &str = "runome-unlock";
 /// Rules that exist on every computer where users can log in.
 const COMMON_SERVICE: &str = "login";
 const SERVICE_FOLDERS: [&str; 2] = ["/etc/pam.d", "/usr/lib/pam.d"];

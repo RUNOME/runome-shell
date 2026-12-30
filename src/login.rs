@@ -121,7 +121,7 @@ fn report_hints(wanted: &Receiver<bool>) {
 /// Makes sleep wait until the returned handle is dropped.
 async fn delay_sleep(manager: &LoginManagerProxy<'_>) -> Option<OwnedFd> {
     let delay = manager
-        .inhibit("sleep", "RNOME", "The screen locks first", "delay")
+        .inhibit("sleep", "RUNOME", "The screen locks first", "delay")
         .await;
     delay
         .inspect_err(|error| warn!(%error, "The computer may sleep before the screen is locked"))

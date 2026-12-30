@@ -2,8 +2,8 @@
 
 use rlibadwaita::ColorScheme;
 use rmutter::Texture;
-use rnome_settings_daemon::client::power_mode::PowerMode;
 use rtk::{Canvas, Color, Point, Rect, Size, TextStyle, Weight};
+use runome_settings_daemon::client::power_mode::PowerMode;
 
 use crate::{
     devices::Devices,

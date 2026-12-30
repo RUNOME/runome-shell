@@ -15,7 +15,7 @@ use zbus::{Connection, OwnedVariant, Variant};
 use super::Wake;
 use crate::login;
 
-const OBJECT_PATH: &str = "/org/rnome/PolicyKit1/AuthenticationAgent";
+const OBJECT_PATH: &str = "/org/runome/PolicyKit1/AuthenticationAgent";
 const FALLBACK_LOCALE: &str = "C";
 
 /// A kind of person or session, and what tells it apart.

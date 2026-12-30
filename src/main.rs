@@ -1,4 +1,4 @@
-//! The RNOME desktop shell.
+//! The RUNOME desktop shell.
 
 mod background;
 mod devices;
@@ -44,17 +44,17 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     greeter::Greeter,
-    shell::{RnomeShell, Role},
+    shell::{Role, RunomeShell},
 };
 
-const HELP: &str = "rnome-shell, the RNOME desktop shell
+const HELP: &str = "runome-shell, the RUNOME desktop shell
 
-Usage: rnome-shell [options] [-- program arguments...]
+Usage: runome-shell [options] [-- program arguments...]
 
   --wallpaper FILE  Show a picture behind the windows
   --scale NUMBER    Draw everything larger, such as 1.25 or 2
   --nested          Run in a window even if no other desktop is found
-  --session         Take part in the session of the rnome-session program
+  --session         Take part in the session of the runome-session program
   --greeter         Show the login screen of the rdm login manager instead of a desktop
   --socket FILE     Where the login screen finds the login manager
   --help            Show this text
@@ -129,7 +129,7 @@ fn main() -> ExitCode {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
-    let filter = EnvFilter::try_from_env("RNOME_LOG").unwrap_or_else(|_| EnvFilter::new("info,smithay=warn"));
+    let filter = EnvFilter::try_from_env("RUNOME_LOG").unwrap_or_else(|_| EnvFilter::new("info,smithay=warn"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -148,7 +148,7 @@ fn main() -> ExitCode {
         let socket = options.socket.unwrap_or_else(|| GREETER_SOCKET.into());
         Box::new(Greeter::new(socket))
     } else {
-        Box::new(RnomeShell::new(options.wallpaper.as_deref(), options.program, role))
+        Box::new(RunomeShell::new(options.wallpaper.as_deref(), options.program, role))
     };
     let display = if is_window {
         Display::Window { scale: options.scale }

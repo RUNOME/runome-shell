@@ -13,15 +13,15 @@ use rmutter::{
     Preferences, Rectangle, ScreenMode, ScreenPreference, ScreenSide, ScreenTurn, Shell, ShellAction, Texture,
     TitleBar, TypedText, WindowId,
 };
-use rnome_settings_daemon::{
+use rtk::{
+    IconLoader, Point, Rect, Size,
+    apps::{App, AppSystem, EntryFiles},
+};
+use runome_settings_daemon::{
     Settings,
     client::{SettingsLink, bluetooth::BluetoothRequest},
     screens::{ScreenSettings, Side, Turn},
     settings::{MAX_POINTER_SPEED, layout_parts},
-};
-use rtk::{
-    IconLoader, Point, Rect, Size,
-    apps::{App, AppSystem, EntryFiles},
 };
 use tracing::{debug, error, warn};
 
@@ -67,7 +67,7 @@ pub struct Role {
     pub owns_screen: bool,
 }
 
-pub struct RnomeShell {
+pub struct RunomeShell {
     painter: Painter,
     apps: AppSystem,
     app_files: EntryFiles,
@@ -183,7 +183,7 @@ fn preferences(settings: &Settings) -> Preferences {
     }
 }
 
-impl RnomeShell {
+impl RunomeShell {
     pub fn new(wallpaper: Option<&Path>, program: Vec<String>, role: Role) -> Self {
         Self {
             painted_at: Instant::now(),
@@ -1139,10 +1139,10 @@ impl RnomeShell {
     }
 }
 
-impl Shell for RnomeShell {
+impl Shell for RunomeShell {
     fn started(&mut self, compositor: &mut Compositor) {
         if self.unlocker.is_none() {
-            warn!("The screen cannot lock because rnome-unlock is not installed");
+            warn!("The screen cannot lock because runome-unlock is not installed");
         }
         if self.role.owns_screen {
             match LoginWatch::start(compositor.waker()) {
@@ -1522,7 +1522,7 @@ mod tests {
 
     #[test]
     fn an_animation_that_ends_after_painting_gets_a_last_frame() {
-        let mut shell = RnomeShell::new(None, Vec::new(), Role::default());
+        let mut shell = RunomeShell::new(None, Vec::new(), Role::default());
         shell.overview.show(stage::DESKTOP);
         shell.painted_at = Instant::now();
         std::thread::sleep(LONGER_THAN_ANIMATIONS);

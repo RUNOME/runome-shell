@@ -222,7 +222,7 @@ impl Service {
 
     fn get_server_information(&self) -> (&'static str, &'static str, &'static str, &'static str) {
         const SPECIFICATION: &str = "1.2";
-        ("rnome-shell", "RNOME", env!("CARGO_PKG_VERSION"), SPECIFICATION)
+        ("runome-shell", "RUNOME", env!("CARGO_PKG_VERSION"), SPECIFICATION)
     }
 
     #[zbus(signal)]

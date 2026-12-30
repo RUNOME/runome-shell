@@ -52,7 +52,7 @@ trait SessionManager {
 }
 
 #[zbus::proxy(
-    interface = "org.rnome.SessionManager",
+    interface = "org.runome.SessionManager",
     default_service = "org.gnome.SessionManager",
     default_path = "/org/gnome/SessionManager"
 )]

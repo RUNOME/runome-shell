@@ -13,7 +13,7 @@ pub struct TestProgram(PathBuf);
 
 impl TestProgram {
     pub fn new(name: &str, script: &str) -> Self {
-        let file = env::temp_dir().join(format!("rnome-{name}-{}", std::process::id()));
+        let file = env::temp_dir().join(format!("runome-{name}-{}", std::process::id()));
         // A file this process writes itself cannot run while another test starts a program.
         let mut writer = Command::new("install")
             .args(["-m", "700", "/dev/stdin"])

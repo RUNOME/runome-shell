@@ -13,7 +13,7 @@ use rmutter::Waker;
 use tracing::error;
 use zeroize::Zeroizing;
 
-const PROGRAM: &str = "rnome-unlock";
+const PROGRAM: &str = "runome-unlock";
 const WRONG_PASSWORD: i32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

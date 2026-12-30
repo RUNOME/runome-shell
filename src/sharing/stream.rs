@@ -234,7 +234,7 @@ fn run(sending: Sending, commands: Receiver<Command>, own_commands: Sender<Comma
     let properties = properties! {
         *pw::keys::NODE_DESCRIPTION => "Shared Screen",
     };
-    let stream = StreamRc::new(core.clone(), "rnome-screen-sharing", properties)?;
+    let stream = StreamRc::new(core.clone(), "runome-screen-sharing", properties)?;
     let sending = Rc::new(RefCell::new(sending));
     let problem = Rc::new(RefCell::new(None));
 

@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{permission::Wake, screenshot::PictureRequest};
 
-const NAME: &str = "org.freedesktop.impl.portal.desktop.rnome-shell";
+const NAME: &str = "org.freedesktop.impl.portal.desktop.runome-shell";
 const PATH: &str = "/org/freedesktop/portal/desktop";
 /// The version of the interface that this follows.
 const VERSION: u32 = 5;

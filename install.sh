@@ -1,15 +1,15 @@
 #!/bin/sh
-# Installs or removes rnome-shell after it was built with "cargo build --release".
+# Installs or removes runome-shell after it was built with "cargo build --release".
 set -eu
 cd "$(dirname "$0")"
 built=${CARGO_TARGET_DIR:-target}/release
 # Packages set DESTDIR to collect the files in a folder.
 root=${DESTDIR:-}
 files="\
-755 $built/rnome-shell /usr/bin/rnome-shell
-755 $built/rnome-unlock /usr/bin/rnome-unlock
-644 data/rnome-unlock.pam /usr/lib/pam.d/rnome-unlock
-644 data/rnome-shell.portal /usr/share/xdg-desktop-portal/portals/rnome-shell.portal"
+755 $built/runome-shell /usr/bin/runome-shell
+755 $built/runome-unlock /usr/bin/runome-unlock
+644 data/runome-unlock.pam /usr/lib/pam.d/runome-unlock
+644 data/runome-shell.portal /usr/share/xdg-desktop-portal/portals/runome-shell.portal"
 
 case ${1:-install} in
 install)

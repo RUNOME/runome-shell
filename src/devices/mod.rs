@@ -4,7 +4,7 @@ pub mod brightness;
 pub mod players;
 
 use rmutter::Waker;
-use rnome_settings_daemon::client::{
+use runome_settings_daemon::client::{
     ServiceLink, bluetooth::Bluetooth, network::WirelessNetwork, power_mode::PowerModes, sound::Sound,
 };
 

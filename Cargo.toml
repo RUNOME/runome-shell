@@ -1,11 +1,11 @@
 [package]
-name = "rnome-shell"
+name = "runome-shell"
 version = "0.1.0"
-description = "The RNOME desktop shell"
+description = "The RUNOME desktop shell"
 edition = "2024"
 rust-version = "1.100"
 publish = false
-default-run = "rnome-shell"
+default-run = "runome-shell"
 
 [dependencies]
 futures = "0.3"
@@ -16,7 +16,7 @@ pam-client2 = { version = "0.5.6", default-features = false }
 rdm = { path = "../rdm", default-features = false }
 rlibadwaita = { path = "../rlibadwaita" }
 rmutter = { path = "../rmutter" }
-rnome-settings-daemon = { path = "../rnome-settings-daemon", features = ["client"] }
+runome-settings-daemon = { path = "../runome-settings-daemon", features = ["client"] }
 rtk = { path = "../rtk" }
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }

@@ -34,14 +34,14 @@ const CLOSE_SIZE: f32 = 32.0;
 /// Workspaces further away than this are off the screen.
 const VISIBLE_NEIGHBORS: f32 = 1.5;
 /// The desktop entry of the settings window.
-pub const SETTINGS_APP: &str = "org.rnome.Settings";
+pub const SETTINGS_APP: &str = "org.runome.Settings";
 /// Applications in the dash before the user changes it, as desktop entry names of which the first installed one counts.
 const FAVORITES: &[&[&str]] = &[
     &["firefox", "org.mozilla.firefox"],
-    &["org.rnome.Nautilus", "org.gnome.Nautilus"],
+    &["org.runome.Nautilus", "org.gnome.Nautilus"],
     &["org.gnome.Calendar"],
-    &["org.rnome.TextEditor", "org.gnome.TextEditor"],
-    &["org.rnome.Console", "org.gnome.Console"],
+    &["org.runome.TextEditor", "org.gnome.TextEditor"],
+    &["org.runome.Console", "org.gnome.Console"],
     &[SETTINGS_APP, "org.gnome.Settings"],
 ];
 
