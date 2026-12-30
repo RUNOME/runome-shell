@@ -22,7 +22,7 @@ use self::{
     access::{AccessQuestion, AccessRequest},
     background::{Background, BackgroundRequest},
     chooser::{Chooser, Content},
-    portal::{ChosenStream, PortalLink, ShareRequest, SharingEvent},
+    portal::{ChosenStream, PortalLink, Remembered, ShareAnswer, ShareRequest, SharingEvent},
     stream::RunningStream,
 };
 use crate::{
@@ -47,6 +47,33 @@ struct ActiveShare {
 struct Question {
     request: ShareRequest,
     chooser: Chooser,
+}
+
+/// Returns what a screen or window is called in the next session.
+fn lasting_name(compositor: &Compositor, source: &ShareSource) -> Option<Remembered> {
+    match source {
+        ShareSource::Screen(name) => Some(Remembered::Screen(name.clone())),
+        ShareSource::Window(id) => compositor.window(*id).map(|managed| Remembered::Window {
+            app_id: managed.app_id(),
+            title: managed.title(),
+        }),
+    }
+}
+
+/// Finds everything the user shared with the program before, or nothing if a part of it is gone.
+fn sources_from_before(compositor: &Compositor, request: &ShareRequest) -> Option<Vec<ShareSource>> {
+    let before = &request.wish.before;
+    if before.is_empty() {
+        return None;
+    }
+    let choices = chooser::choices(compositor, &request.wish);
+    let find = |wanted: &Remembered| {
+        let mut sources = choices.iter().map(|choice| &choice.source);
+        sources
+            .find(|source| lasting_name(compositor, source).as_ref() == Some(wanted))
+            .cloned()
+    };
+    before.iter().map(find).collect()
 }
 
 pub struct Sharing {
@@ -118,11 +145,11 @@ impl Sharing {
         self.forget(|request| request.answer.is_canceled());
         self.waiting_access.retain(|request| !request.answer.is_canceled());
         self.access.take_if(|question| question.request.answer.is_canceled());
-        let is_new = !self.is_asking() && has_room && self.open_next(apps);
+        let is_new = !self.is_asking() && has_room && self.open_next(compositor, apps);
         if let Some(question) = &mut self.question {
             question
                 .chooser
-                .update(chooser::choices(compositor, question.request.wish));
+                .update(chooser::choices(compositor, &question.request.wish));
         }
         is_new
     }
@@ -149,15 +176,23 @@ impl Sharing {
         self.waiting_pictures.pop_front()
     }
 
-    fn open_next(&mut self, apps: &AppSystem) -> bool {
+    fn open_next(&mut self, compositor: &mut Compositor, apps: &AppSystem) -> bool {
         self.access = self.waiting_access.pop_front().map(AccessQuestion::new);
         if self.access.is_some() {
             return true;
         }
-        self.question = self.waiting.pop_front().map(|request| {
+        let next = self.waiting.pop_front();
+        let next = next.and_then(|request| match sources_from_before(compositor, &request) {
+            Some(sources) => {
+                self.share_all(compositor, request, &sources, true);
+                None
+            }
+            None => Some(request),
+        });
+        self.question = next.map(|request| {
             let asker = chooser::asker_name(&request.app_id, apps);
             Question {
-                chooser: Chooser::new(asker, request.wish.takes_many),
+                chooser: Chooser::new(asker, request.wish.takes_many, request.wish.can_be_remembered()),
                 request,
             }
         });
@@ -211,6 +246,12 @@ impl Sharing {
         }
     }
 
+    pub fn toggle_memory(&mut self) {
+        if let Some(question) = &mut self.question {
+            question.chooser.toggle_memory();
+        }
+    }
+
     pub fn scroll(&mut self, is_down: bool) {
         if let Some(question) = &mut self.question {
             question.chooser.scroll(is_down);
@@ -239,15 +280,27 @@ impl Sharing {
         let Some(question) = self.question.take_if(has_choice) else {
             return;
         };
-        let request = question.request;
+        let is_remembered = question.chooser.is_remembered();
+        self.share_all(compositor, question.request, question.chooser.selected(), is_remembered);
+    }
+
+    fn share_all(
+        &mut self,
+        compositor: &mut Compositor,
+        request: ShareRequest,
+        sources: &[ShareSource],
+        is_remembered: bool,
+    ) {
+        let kept = sources.iter().filter(|_| is_remembered);
+        let remembered = kept.filter_map(|source| lasting_name(compositor, source)).collect();
         let mut streams = Vec::new();
-        for source in question.chooser.selected() {
+        for source in sources {
             match self.share(compositor, source, &request) {
                 Ok(stream) => streams.push(stream),
                 Err(error) => error!(%error, "Could not share the screen"),
             }
         }
-        if streams.is_empty() || request.answer.send(streams).is_err() {
+        if streams.is_empty() || request.answer.send(ShareAnswer { streams, remembered }).is_err() {
             info!("The program does not want to see the screen anymore");
             self.stop(compositor, |share| share.session == request.session);
         }

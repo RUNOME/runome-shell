@@ -15,7 +15,8 @@ use futures::{
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use zbus::{
-    Connection, ObjectServer, OwnedObjectPath, Type, as_variant::optional, connection, object_server::SignalEmitter,
+    Connection, ObjectServer, OwnedObjectPath, OwnedVariant, Type, Variant, as_variant::optional, connection,
+    object_server::SignalEmitter,
 };
 
 use super::{
@@ -46,14 +47,81 @@ const POINTER_DRAWN: u32 = 2;
 
 /// The program has to ask again next time.
 const NOT_REMEMBERED: u32 = 0;
+/// Names this desktop and the form of its data in what the portal keeps for a program.
+const MEMORY_OWNER: &str = "RUNOME";
+const MEMORY_VERSION: u32 = 1;
 
 /// What a program wants to see.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Wish {
     pub takes_screens: bool,
     pub takes_windows: bool,
     pub takes_many: bool,
     pub shows_pointer: bool,
+    /// Whether the program can keep the choice for the next time, in the numbers of the portal.
+    memory_mode: u32,
+    /// What the user let it see the last time.
+    pub before: Vec<Remembered>,
+}
+
+impl Wish {
+    pub fn can_be_remembered(&self) -> bool {
+        self.memory_mode != NOT_REMEMBERED
+    }
+}
+
+/// Something the user shared before, in a form that lasts longer than the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Remembered {
+    Screen(String),
+    Window { app_id: String, title: String },
+}
+
+/// The kind in the bits of the portal, the name of the screen or program and the title of the window.
+type MemoryParts = (u32, String, String);
+
+/// The owner, the version and the data, as the portal keeps them.
+type Memory = (String, u32, OwnedVariant);
+
+fn memory_of(shared: Vec<Remembered>) -> zbus::Result<Memory> {
+    let parts: Vec<MemoryParts> = shared
+        .into_iter()
+        .map(|item| match item {
+            Remembered::Screen(name) => (SCREENS, name, String::new()),
+            Remembered::Window { app_id, title } => (WINDOWS, app_id, title),
+        })
+        .collect();
+    let data = OwnedVariant::try_from(Variant::from(parts))?;
+    Ok((MEMORY_OWNER.to_owned(), MEMORY_VERSION, data))
+}
+
+/// Reads what was shared before, which is nothing when another desktop wrote it.
+fn remembered(memory: Option<Memory>) -> Vec<Remembered> {
+    let Some((owner, version, data)) = memory else {
+        return Vec::new();
+    };
+    if owner != MEMORY_OWNER || version != MEMORY_VERSION {
+        return Vec::new();
+    }
+    let parts = Vec::<MemoryParts>::try_from(data).unwrap_or_else(|error| {
+        warn!(%error, "What was shared before is not known");
+        Vec::new()
+    });
+    parts
+        .into_iter()
+        .map(|(kind, name, title)| match kind {
+            WINDOWS => Remembered::Window { app_id: name, title },
+            _ => Remembered::Screen(name),
+        })
+        .collect()
+}
+
+/// What the user decided about a program that wants to see something.
+#[derive(Debug)]
+pub struct ShareAnswer {
+    pub streams: Vec<ChosenStream>,
+    /// What the program may see again without a question.
+    pub remembered: Vec<Remembered>,
 }
 
 /// A program that waits until the user chose what to share.
@@ -62,7 +130,7 @@ pub struct ShareRequest {
     pub session: String,
     pub app_id: String,
     pub wish: Wish,
-    pub answer: oneshot::Sender<Vec<ChosenStream>>,
+    pub answer: oneshot::Sender<ShareAnswer>,
 }
 
 /// Something the user shares with the program.
@@ -150,16 +218,22 @@ struct SourceOptions {
     multiple: Option<bool>,
     #[serde(with = "optional")]
     cursor_mode: Option<u32>,
+    #[serde(with = "optional")]
+    persist_mode: Option<u32>,
+    #[serde(with = "optional")]
+    restore_data: Option<Memory>,
 }
 
 impl SourceOptions {
-    fn wish(&self) -> Wish {
+    fn wish(self) -> Wish {
         let types = self.types.unwrap_or(SCREENS);
         Wish {
             takes_screens: types & SCREENS != 0,
             takes_windows: types & WINDOWS != 0,
             takes_many: self.multiple.unwrap_or(false),
             shows_pointer: self.cursor_mode == Some(POINTER_DRAWN),
+            memory_mode: self.persist_mode.unwrap_or(NOT_REMEMBERED),
+            before: remembered(self.restore_data),
         }
     }
 }
@@ -188,6 +262,8 @@ struct Results {
     streams: Option<Vec<(u32, StreamDetails)>>,
     #[serde(with = "optional", skip_serializing_if = "Option::is_none")]
     persist_mode: Option<u32>,
+    #[serde(with = "optional", skip_serializing_if = "Option::is_none")]
+    restore_data: Option<Memory>,
 }
 
 /// Stands for one question, which the program can take back.
@@ -326,6 +402,7 @@ impl ScreenCast {
         let Some(wish) = self.take_wish(&session_handle) else {
             return Ok((FAILED, Results::default()));
         };
+        let memory_mode = wish.memory_mode;
         let (answer, chosen) = oneshot::channel();
         self.reporter.report(SharingEvent::Asked(ShareRequest {
             session: session_handle.to_string(),
@@ -336,11 +413,19 @@ impl ScreenCast {
         let Some(chosen) = answered(server, &handle, &self.reporter.wake, chosen).await? else {
             return Ok((CANCELLED, Results::default()));
         };
-        Ok(match described(chosen).await {
+        let memory = if chosen.remembered.is_empty() {
+            None
+        } else {
+            memory_of(chosen.remembered)
+                .inspect_err(|error| warn!(%error, "The choice is not remembered"))
+                .ok()
+        };
+        Ok(match described(chosen.streams).await {
             Some(streams) => {
                 let results = Results {
                     streams: Some(streams),
-                    persist_mode: Some(NOT_REMEMBERED),
+                    persist_mode: Some(if memory.is_some() { memory_mode } else { NOT_REMEMBERED }),
+                    restore_data: memory,
                 };
                 (CHOSEN, results)
             }
@@ -446,9 +531,27 @@ mod tests {
             types: Some(WINDOWS),
             multiple: Some(true),
             cursor_mode: Some(POINTER_DRAWN),
+            ..SourceOptions::default()
         };
         let wish = options.wish();
         assert!(!wish.takes_screens && wish.takes_windows && wish.takes_many && wish.shows_pointer);
+    }
+
+    #[test]
+    fn only_this_desktop_reads_what_it_remembers() {
+        let shared = vec![
+            Remembered::Screen("DP-1".to_owned()),
+            Remembered::Window {
+                app_id: "org.runome.Console".to_owned(),
+                title: "Console".to_owned(),
+            },
+        ];
+        let memory = memory_of(shared.clone()).expect("the data has a form");
+        assert_eq!(remembered(Some(memory)), shared);
+        let mut foreign = memory_of(shared).expect("the data has a form");
+        foreign.0 = "GNOME".to_owned();
+        assert!(remembered(Some(foreign)).is_empty());
+        assert!(remembered(None).is_empty());
     }
 
     #[test]

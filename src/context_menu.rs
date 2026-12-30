@@ -1,6 +1,6 @@
 //! The menu of a right click on an application, a window or the free desktop.
 
-use rmutter::{Compositor, Keysym, Placement, Texture, WindowId};
+use rmutter::{Compositor, Direction, Keysym, Placement, Texture, WindowId};
 use rtk::{Point, Rect, Size, TextStyle, Weight, apps::AppSystem};
 
 use crate::{
@@ -46,11 +46,19 @@ pub enum MenuCommand {
     Resize(WindowId),
     SetAbove(WindowId, bool),
     MoveToWorkspace(WindowId, usize),
+    MoveToScreen(WindowId, Direction),
     Close(WindowId),
     OpenSettings,
     OpenSettingsPage(SettingsPage),
     OpenTerminal,
 }
+
+const SCREEN_LABELS: [(&str, Direction); 4] = [
+    ("Move to Monitor Up", Direction::Up),
+    ("Move to Monitor Down", Direction::Down),
+    ("Move to Monitor Left", Direction::Left),
+    ("Move to Monitor Right", Direction::Right),
+];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
@@ -224,6 +232,10 @@ impl ContextMenu {
                 MenuCommand::MoveToWorkspace(id, workspace + 1),
             ));
         }
+        let screens = SCREEN_LABELS
+            .iter()
+            .filter(|(_, direction)| compositor.has_screen_beside(window, *direction));
+        stay.extend(screens.map(|(label, direction)| Row::entry(*label, MenuCommand::MoveToScreen(id, *direction))));
         let groups = [
             vec![Row::entry("Take Screenshot", MenuCommand::TakePicture(id))],
             arrange,

@@ -963,6 +963,7 @@ impl RunomeShell {
                 compositor.move_to_workspace(id, workspace);
                 compositor.activate_window(id);
             }
+            MenuCommand::MoveToScreen(id, direction) => compositor.move_to_screen(id, direction),
             MenuCommand::Close(id) => compositor.close_window(id),
             MenuCommand::OpenSettings => self.open_settings(compositor),
             MenuCommand::OpenSettingsPage(page) => self.open_settings_page(compositor, page),
@@ -1023,6 +1024,11 @@ impl RunomeShell {
             Target::DoNotDisturb => self.toggle_do_not_disturb(),
             Target::DialogCancel => self.close_question(),
             Target::DialogConfirm => self.confirm_question(compositor),
+            Target::ShareMemory => {
+                if let Some(sharing) = &mut self.sharing {
+                    sharing.toggle_memory();
+                }
+            }
             Target::ShareChoice(number) => {
                 if let Some(sharing) = &mut self.sharing {
                     sharing.choose(number);

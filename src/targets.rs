@@ -73,6 +73,8 @@ pub enum Target {
     DialogConfirm,
     /// A screen or window that can be shared, counted from the first one.
     ShareChoice(usize),
+    /// Whether the program may see the same things again without a question.
+    ShareMemory,
     /// The sign on the panel that the screen is shared, which ends that.
     StopSharing,
     /// The button on the panel that shows or hides the keyboard on the screen.

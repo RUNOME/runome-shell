@@ -32,10 +32,32 @@ const GRID_SIZE: Size = Size::new(
     TILE_SIZE.width * COLUMNS as f32 + TILE_SPACING * (COLUMNS as f32 - 1.0),
     TILE_SIZE.height * ROWS_IN_VIEW as f32 + TILE_SPACING * (ROWS_IN_VIEW as f32 - 1.0),
 );
-const SIZE: Size = Size::new(
-    GRID_SIZE.width + PADDING * 2.0,
-    GRID_TOP + GRID_SIZE.height + GRID_MARGIN + BUTTON_HEIGHT + PADDING,
-);
+const WIDTH: f32 = GRID_SIZE.width + PADDING * 2.0;
+const HEIGHT: f32 = GRID_TOP + GRID_SIZE.height + GRID_MARGIN + BUTTON_HEIGHT + PADDING;
+const MEMORY_HEIGHT: f32 = 36.0;
+const CHECK_SIZE: f32 = 20.0;
+const CHECK_RADIUS: f32 = 6.0;
+const CHECK_GAP: f32 = 10.0;
+
+/// Returns the size of the dialog, which has one more row when the choice can be remembered.
+fn dialog_size(can_be_remembered: bool) -> Size {
+    let more = if can_be_remembered {
+        MEMORY_HEIGHT + GRID_MARGIN
+    } else {
+        0.0
+    };
+    Size::new(WIDTH, HEIGHT + more)
+}
+
+/// Returns the place of the row that keeps the choice for the next time.
+fn memory_rect() -> Rect {
+    Rect::new(
+        PADDING,
+        GRID_TOP + GRID_SIZE.height + GRID_MARGIN,
+        GRID_SIZE.width,
+        MEMORY_HEIGHT,
+    )
+}
 
 /// A screen or window that can be shared.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,7 +77,7 @@ impl Choice {
 }
 
 /// Lists what a program may ask for, with the screens first and then the windows that were used last.
-pub fn choices(compositor: &Compositor, wish: Wish) -> Vec<Choice> {
+pub fn choices(compositor: &Compositor, wish: &Wish) -> Vec<Choice> {
     let screens = compositor.screens();
     let is_only = screens.len() == 1;
     let screens = screens.into_iter().filter(|_| wish.takes_screens).map(|screen| Choice {
@@ -94,6 +116,8 @@ pub struct Chooser {
     /// The choice that the arrow keys reached.
     current: Option<usize>,
     first_row: usize,
+    /// Whether the choice counts for the next time too, or nothing if the program cannot keep it.
+    memory: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,6 +137,8 @@ pub struct Content {
     first_row: usize,
     row_count: usize,
     is_ready: bool,
+    memory: Option<bool>,
+    is_memory_hovered: bool,
     hovered: Option<Target>,
 }
 
@@ -146,7 +172,7 @@ fn fitted(size: Size, space: Rect) -> Rect {
 }
 
 impl Chooser {
-    pub fn new(asker: String, takes_many: bool) -> Self {
+    pub fn new(asker: String, takes_many: bool, can_be_remembered: bool) -> Self {
         Self {
             asker,
             takes_many,
@@ -154,7 +180,16 @@ impl Chooser {
             selected: Vec::new(),
             current: None,
             first_row: 0,
+            memory: can_be_remembered.then_some(false),
         }
+    }
+
+    pub fn toggle_memory(&mut self) {
+        self.memory = self.memory.map(|is_on| !is_on);
+    }
+
+    pub fn is_remembered(&self) -> bool {
+        self.memory == Some(true)
     }
 
     /// Follows windows that open, close or change while the question is open.
@@ -203,6 +238,10 @@ impl Chooser {
     }
 
     pub fn key(&mut self, press: KeyPress) {
+        if press.key == Keysym::r {
+            self.toggle_memory();
+            return;
+        }
         let Some(last) = self.choices.len().checked_sub(1) else {
             return;
         };
@@ -251,6 +290,8 @@ impl Chooser {
             first_row: self.first_row,
             row_count: self.row_count(),
             is_ready: !self.selected.is_empty(),
+            memory: self.memory,
+            is_memory_hovered: hovered == Some(Target::ShareMemory),
             hovered: dialog_parts::hovered_button(hovered),
         }
     }
@@ -263,7 +304,11 @@ impl Chooser {
         painter: &mut Painter,
         scene: &mut Scene,
     ) {
-        let place = dialog_parts::place_on(screen, SIZE);
+        let size = dialog_size(self.memory.is_some());
+        let place = dialog_parts::place_on(screen, size);
+        if self.memory.is_some() {
+            scene.target(memory_rect().translated(place.x, place.y), Target::ShareMemory);
+        }
         let first = self.first_row * COLUMNS;
         for (number, choice) in self.in_view() {
             let tile = tile_rect(number - first).translated(place.x, place.y);
@@ -273,7 +318,7 @@ impl Chooser {
             scene.target(tile, Target::ShareChoice(number));
         }
         let texture = picture.get(self.content(painter.look, hovered), |content| draw(content, painter));
-        dialog_parts::place(&texture, SIZE, screen, shade, scene);
+        dialog_parts::place(&texture, size, screen, shade, scene);
     }
 }
 
@@ -322,12 +367,44 @@ fn draw_scroll_bar(canvas: &mut Canvas, content: &Content, color: Color) {
     }
     let row_height = GRID_SIZE.height / content.row_count as f32;
     let bar = Rect::new(
-        SIZE.width - PADDING / 2.0 - SCROLL_BAR_WIDTH / 2.0,
+        WIDTH - PADDING / 2.0 - SCROLL_BAR_WIDTH / 2.0,
         GRID_TOP + row_height * content.first_row as f32,
         SCROLL_BAR_WIDTH,
         row_height * ROWS_IN_VIEW as f32,
     );
     canvas.fill_rounded(bar, SCROLL_BAR_WIDTH / 2.0, color.with_opacity(SCROLL_BAR_OPACITY));
+}
+
+fn draw_memory(canvas: &mut Canvas, is_on: bool, is_hovered: bool, painter: &mut Painter) {
+    let palette = painter.palette();
+    let row = memory_rect();
+    if is_hovered {
+        canvas.fill_rounded(row, TILE_RADIUS, palette.control);
+    }
+    let check = Rect::new(
+        row.x + CHECK_GAP,
+        row.y + (row.height - CHECK_SIZE) / 2.0,
+        CHECK_SIZE,
+        CHECK_SIZE,
+    );
+    if is_on {
+        canvas.fill_rounded(check, CHECK_RADIUS, palette.accent);
+        painter.symbol(
+            canvas,
+            "object-select-symbolic",
+            check.inset(SELECTED_BORDER),
+            palette.accent_text,
+        );
+    } else {
+        let border = check.inset(SELECTED_BORDER / 2.0);
+        canvas.stroke_rounded(border, CHECK_RADIUS, SELECTED_BORDER, palette.dim_text);
+    }
+    let left = check.right() + CHECK_GAP;
+    let label = Rect::new(left, row.y, row.right() - left, row.height);
+    let style = TextStyle::new(TEXT_SIZE, palette.text);
+    painter
+        .text
+        .draw(canvas, "Share the same again without asking", label, style);
 }
 
 fn draw(content: &Content, painter: &mut Painter) -> Texture {
@@ -336,7 +413,8 @@ fn draw(content: &Content, painter: &mut Painter) -> Texture {
         is_ready: content.is_ready,
         ..Buttons::confirm("Share")
     };
-    let mut canvas = draw_frame(SIZE, "Share the Screen", buttons, content.hovered, painter);
+    let size = dialog_size(content.memory.is_some());
+    let mut canvas = draw_frame(size, "Share the Screen", buttons, content.hovered, painter);
     let top = Point::new(PADDING, PADDING + TITLE_HEIGHT + MESSAGE_SPACING);
     let message = Rect::new(top.x, top.y, GRID_SIZE.width, MESSAGE_HEIGHT);
     let style = TextStyle::new(TEXT_SIZE, palette.dim_text).align(Align::Center);
@@ -345,6 +423,9 @@ fn draw(content: &Content, painter: &mut Painter) -> Texture {
         draw_tile(&mut canvas, tile, tile_rect(number), painter);
     }
     draw_scroll_bar(&mut canvas, content, palette.text);
+    if let Some(is_on) = content.memory {
+        draw_memory(&mut canvas, is_on, content.is_memory_hovered, painter);
+    }
     Texture::new(&canvas)
 }
 
@@ -362,7 +443,7 @@ mod tests {
     }
 
     fn chooser(takes_many: bool, count: usize) -> Chooser {
-        let mut chooser = Chooser::new("A program".to_owned(), takes_many);
+        let mut chooser = Chooser::new("A program".to_owned(), takes_many, true);
         chooser.update(screens(count));
         chooser
     }
@@ -397,6 +478,17 @@ mod tests {
         assert_eq!(names(&many), ["0", "2"]);
         many.choose(0);
         assert_eq!(names(&many), ["2"], "a second click takes it back");
+    }
+
+    #[test]
+    fn a_choice_is_remembered_only_when_the_user_wants_that() {
+        let mut chooser = chooser(false, 1);
+        assert!(!chooser.is_remembered());
+        press(&mut chooser, Keysym::r);
+        assert!(chooser.is_remembered());
+        let mut once = Chooser::new(String::new(), false, false);
+        once.toggle_memory();
+        assert!(!once.is_remembered());
     }
 
     #[test]
