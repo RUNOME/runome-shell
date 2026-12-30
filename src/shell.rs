@@ -1,6 +1,7 @@
 //! Puts the parts of the desktop together and reacts to the user.
 
 pub mod shortcuts;
+mod spoken;
 
 use std::{
     collections::HashMap,
@@ -12,7 +13,7 @@ use std::{
 use jiff::{ToSpan, ZonedDateTime, civil::Date};
 use rlibadwaita::{Accent, ColorScheme, animation::set_reduced_motion};
 use rmutter::{
-    Actor, Compositor, Finger, Insets, KeyPress, KeyRepeat, Keysym, LaunchKey, Logical, MediaKey, MenuPlace,
+    Actor, Compositor, Finger, Insets, KeyPress, KeyRepeat, KeyReport, Keysym, LaunchKey, Logical, MediaKey, MenuPlace,
     MouseButton, MousePreferences, Picture, PicturePart, Preferences, Rectangle, ScreenMode, ScreenPreference,
     ScreenSide, ScreenTurn, Shell, ShellAction, Swipe, SwipeAxis, Texture, TitleBar, TouchpadPreferences, TypedText,
     WindowId,
@@ -21,6 +22,7 @@ use rtk::{
     IconLoader, Point, Rect, Size,
     apps::{App, AppSystem, EntryFiles},
     file_apps::FileApps,
+    reader::Reader,
 };
 use runome_settings_daemon::{
     AppFolder, Settings,
@@ -41,6 +43,7 @@ use crate::{
     dialog_parts::SHADE_OPACITY,
     end_dialog::{EndDialog, EndDialogPicture},
     favorites,
+    key_monitor::KeyMonitor,
     layout::{PANEL_HEIGHT, stage, to_rect},
     level_popup::{LevelContent, LevelPopup, PopupDetail},
     lock_screen::{LockScreen, Surroundings},
@@ -147,6 +150,10 @@ pub struct RunomeShell {
     keyboard: ScreenKeyboard,
     /// Where the pointer was last seen.
     pointer: Point,
+    /// None before the desktop started.
+    reader: Option<Reader>,
+    /// None when its thread could not start.
+    key_monitor: Option<KeyMonitor>,
     /// Whether the computer sleeps already because nobody used it.
     has_suspended: bool,
     /// Whether a wallpaper was given at the start, which wins over the setting.
@@ -317,6 +324,8 @@ impl RunomeShell {
             saved_files: HashMap::new(),
             keyboard: ScreenKeyboard::default(),
             pointer: Point::default(),
+            reader: None,
+            key_monitor: None,
             has_suspended: false,
             has_own_wallpaper: wallpaper.is_some(),
             lock_screen: None,
@@ -382,10 +391,15 @@ impl RunomeShell {
 
     /// Moves a slider to the pointer.
     fn drag_slider(&mut self, slider: SliderKind, position: Point) {
-        let Some((track, devices)) = self.targets.area(Target::Slider(slider)).zip(self.devices.as_mut()) else {
+        if let Some(track) = self.targets.area(Target::Slider(slider)) {
+            self.set_slider(slider, slider_level(track, position.x));
+        }
+    }
+
+    fn set_slider(&mut self, slider: SliderKind, level: f32) {
+        let Some(devices) = &mut self.devices else {
             return;
         };
-        let level = slider_level(track, position.x);
         match slider {
             SliderKind::Volume => devices.sound.set_volume(level),
             SliderKind::Brightness => devices.brightness.set(level),
@@ -1881,6 +1895,11 @@ impl RunomeShell {
 impl Shell for RunomeShell {
     fn started(&mut self, compositor: &mut Compositor) {
         self.dash.usual_pins = favorites::find(&self.apps);
+        self.start_reader(compositor);
+        match KeyMonitor::start() {
+            Ok(monitor) => self.key_monitor = Some(monitor),
+            Err(error) => error!(%error, "Could not let screen readers hear keys"),
+        }
         if self.unlocker.is_none() {
             warn!("The screen cannot lock because runome-unlock is not installed");
         }
@@ -1968,12 +1987,15 @@ impl Shell for RunomeShell {
         self.follow_notifications(compositor, now);
         self.follow_keyboard(compositor);
         self.follow_choice(compositor, now);
+        self.follow_reader(compositor);
         compositor.redraw_after(self.next_paint(compositor, &clock));
         if self.lock_screen.is_some() {
             if !was_locked {
                 self.report_locked();
             }
-            return self.paint_lock_screen(compositor, screen, &clock);
+            let actors = self.paint_lock_screen(compositor, screen, &clock);
+            self.tell_reader(compositor);
+            return actors;
         }
         let refusal = self.session.as_ref().and_then(SessionLink::refusal);
         if let Some((dialog, refusal)) = self.dialog.as_mut().zip(refusal) {
@@ -2033,6 +2055,7 @@ impl Shell for RunomeShell {
         };
         self.overview.paint(screen, &mut context, &mut self.painter, &mut scene);
         self.targets = scene.targets;
+        self.tell_reader(compositor);
         scene.actors
     }
 
@@ -2336,6 +2359,12 @@ impl Shell for RunomeShell {
             self.scroll_rest = 0.0;
         }
         true
+    }
+
+    fn watch_key(&mut self, key: KeyReport) -> bool {
+        let is_private = self.lock_screen.is_some() || self.is_asking_permission();
+        let monitor = self.key_monitor.as_ref();
+        monitor.is_some_and(|monitor| monitor.key(key, is_private))
     }
 
     fn text_place(&self) -> Option<Rect> {

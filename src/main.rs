@@ -11,6 +11,7 @@ mod end_dialog;
 mod favorites;
 mod focus;
 mod greeter;
+mod key_monitor;
 mod layout;
 mod level_popup;
 mod lock_screen;

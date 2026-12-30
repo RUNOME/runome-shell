@@ -135,6 +135,12 @@ impl Screenshots {
         self.question.is_some()
     }
 
+    /// Returns what the question for a picture says.
+    pub fn spoken(&self) -> Option<&'static str> {
+        const KEYS: &str = "Choose what the picture shows. Enter takes it, Escape cancels.";
+        self.question.as_ref().map(|question| question.hint().unwrap_or(KEYS))
+    }
+
     /// Asks the user for a part of the screen.
     pub fn ask(&mut self, compositor: &Compositor, pointer: Point, is_video: bool) {
         self.open(compositor, None, pointer, Some(is_video));

@@ -19,8 +19,8 @@ use self::{
     helper::HelperPlaces,
 };
 use crate::{
-    dialog_parts,
-    painter::{Cached, Painter},
+    dialog_parts::{self, Spoken},
+    painter::{Cached, Look, Painter},
     scene::Scene,
     targets::Target,
 };
@@ -113,6 +113,11 @@ impl Permissions {
         if let Some(dialog) = &mut self.dialog {
             dialog.forget_typed();
         }
+    }
+
+    /// Returns what the open question says.
+    pub fn spoken(&self, look: Look, is_caps_lock_on: bool) -> Option<Spoken> {
+        self.dialog.as_ref().map(|dialog| dialog.spoken(look, is_caps_lock_on))
     }
 
     pub fn paint(

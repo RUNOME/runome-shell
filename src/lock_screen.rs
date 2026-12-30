@@ -7,6 +7,7 @@ use rtk::{Align, Point, Rect, Size, TextStyle, Weight};
 use zeroize::Zeroizing;
 
 use crate::{
+    dialog_parts::{Spoken, SpokenField},
     painter::{Cached, Look, Painter},
     prompt::{Entered, PROMPT_SIZE, Prompt, draw_prompt},
     scene::Scene,
@@ -121,6 +122,35 @@ impl LockScreen {
         }
     }
 
+    /// Returns what the screen says, without the secret.
+    pub fn spoken(&self, is_caps_lock_on: bool) -> Spoken {
+        let field = SpokenField {
+            name: self.hint().to_owned(),
+            entered: Entered::Dots(self.password.chars().count()),
+        };
+        Spoken {
+            field: self.is_asking().then_some(field),
+            note: self.note(is_caps_lock_on),
+            ..Spoken::new("Locked", self.user_name.clone(), "")
+        }
+    }
+
+    fn hint(&self) -> &'static str {
+        if self.stage == Stage::Checking {
+            "Checking…"
+        } else {
+            "Password"
+        }
+    }
+
+    fn note(&self, is_caps_lock_on: bool) -> String {
+        if self.message.is_empty() && is_caps_lock_on {
+            "Caps Lock is on".to_owned()
+        } else {
+            self.message.clone()
+        }
+    }
+
     pub fn paint(&mut self, around: &Surroundings<'_>, painter: &mut Painter, scene: &mut Scene) {
         let screen = around.screen;
         let whole = Rect::from_size(screen);
@@ -138,21 +168,12 @@ impl LockScreen {
             let rect = Rect::centered_at(middle(room.height * CLOCK_POSITION), CLOCK_SIZE);
             scene.picture(&texture, rect, 1.0);
         } else {
-            let message = match (self.message.is_empty(), around.is_caps_lock_on) {
-                (true, true) => "Caps Lock is on".to_owned(),
-                _ => self.message.clone(),
-            };
             let content = Prompt {
                 look: painter.look,
                 title: self.user_name.clone(),
-                hint: if self.stage == Stage::Checking {
-                    "Checking…"
-                } else {
-                    "Password"
-                }
-                .to_owned(),
+                hint: self.hint().to_owned(),
                 entered: Entered::Dots(self.password.chars().count()),
-                message,
+                message: self.note(around.is_caps_lock_on),
             };
             let texture = self.prompt.get(content, |content| draw_prompt(content, painter));
             let rect = Rect::centered_at(middle(room.height / 2.0), PROMPT_SIZE);

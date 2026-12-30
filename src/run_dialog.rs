@@ -7,13 +7,14 @@ use rtk::{
 };
 
 use crate::{
-    dialog_parts::{self, BUTTON_HEIGHT, Buttons, PADDING, TITLE_HEIGHT},
+    dialog_parts::{self, BUTTON_HEIGHT, Buttons, PADDING, Spoken, TITLE_HEIGHT},
     painter::{Cached, Look, Painter, SMALL_TEXT_SIZE},
     prompt::{Entered, FIELD_SIZE, draw_field},
     scene::Scene,
     targets::Target,
 };
 
+const TITLE: &str = "Run a Command";
 const SIZE: Size = Size::new(420.0, 236.0);
 const MESSAGE_HEIGHT: f32 = 28.0;
 /// Longer lines do not come from a person.
@@ -35,6 +36,15 @@ impl RunDialog {
             && self.text.chars().count() < MAX_CHARACTERS
         {
             self.text.push(character);
+        }
+    }
+
+    /// Returns what the question says.
+    pub fn spoken(&self) -> Spoken {
+        Spoken {
+            field: Some(Spoken::text_field("Command", &self.text)),
+            note: self.message.to_owned(),
+            ..Spoken::new(TITLE, String::new(), "Run")
         }
     }
 
@@ -75,7 +85,7 @@ fn draw(text: &str, message: &str, hovered: Option<Target>, painter: &mut Painte
         is_ready: !text.trim().is_empty(),
         ..Buttons::confirm("Run")
     };
-    let mut canvas = dialog_parts::draw_frame(SIZE, "Run a Command", buttons, hovered, painter);
+    let mut canvas = dialog_parts::draw_frame(SIZE, TITLE, buttons, hovered, painter);
     let palette = painter.palette();
     let field_x = (SIZE.width - FIELD_SIZE.width) / 2.0;
     let field_y = PADDING + TITLE_HEIGHT + PADDING / 2.0;

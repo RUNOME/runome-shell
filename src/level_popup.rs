@@ -77,6 +77,16 @@ impl LevelPopup {
         self.fade.animate_to(1.0, now);
     }
 
+    /// Returns what the popup says while it shows.
+    pub fn spoken(&self, now: Instant) -> Option<String> {
+        self.until_change(now)?;
+        match self.content?.detail {
+            PopupDetail::Nothing => None,
+            PopupDetail::Level(level) => Some(format!("{:.0} percent", level * 100.0)),
+            PopupDetail::Text(text) => Some(text.to_owned()),
+        }
+    }
+
     pub fn is_animating(&self, now: Instant) -> bool {
         self.fade.is_running(now)
     }

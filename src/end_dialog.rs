@@ -4,7 +4,7 @@ use rmutter::Texture;
 use rtk::{Align, Rect, Size, TextStyle};
 
 use crate::{
-    dialog_parts::{self, Buttons, PADDING, TITLE_HEIGHT, draw_frame, hovered_button},
+    dialog_parts::{self, Buttons, PADDING, Spoken, TITLE_HEIGHT, draw_frame, hovered_button},
     painter::{Cached, Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
     scene::Scene,
     session::{Ending, Refusal},
@@ -78,6 +78,12 @@ impl EndDialog {
             },
             Stage::Refused(Refusal::Failed(reason)) => ("That did not work.".to_owned(), reason.clone()),
         }
+    }
+
+    /// Returns what the question says.
+    pub fn spoken(&self) -> Spoken {
+        let (first, second) = self.message();
+        Spoken::new(self.ending.name(), format!("{first} {second}"), &self.confirm_name())
     }
 
     fn confirm_name(&self) -> String {

@@ -308,6 +308,19 @@ impl ContextMenu {
         }
     }
 
+    /// Returns what an entry says and whether it is checked.
+    pub fn label(&self, row: usize) -> Option<(&str, bool)> {
+        match self.rows.get(row)? {
+            Row::Entry { label, is_checked, .. } => Some((label, *is_checked)),
+            Row::Line | Row::Heading(_) => None,
+        }
+    }
+
+    /// Returns the entry the keyboard is at.
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
     /// Goes through the entries and returns the one that was chosen.
     pub fn key(&mut self, key: Keysym) -> Option<MenuCommand> {
         let entries: Vec<usize> = (0..self.rows.len())

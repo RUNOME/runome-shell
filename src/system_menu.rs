@@ -37,21 +37,21 @@ enum TileSymbol {
 /// A button that shows whether something is on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tile {
-    target: Target,
+    pub target: Target,
     symbol: TileSymbol,
-    name: String,
-    detail: Option<String>,
-    is_on: bool,
+    pub name: String,
+    pub detail: Option<String>,
+    pub is_on: bool,
     /// The settings behind the arrow, if there is one.
     pub page: Option<SettingsPage>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Slider {
-    kind: SliderKind,
+    pub kind: SliderKind,
     symbol: &'static str,
     /// How full the slider is, from 0 to 1.
-    level: f32,
+    pub level: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +86,13 @@ fn power_item_name(item: Target) -> String {
         // The dots say that a question follows.
         Target::Leave(ending) => format!("{}…", ending.name()),
         _ => "Suspend".to_owned(),
+    }
+}
+
+pub fn slider_name(kind: SliderKind) -> &'static str {
+    match kind {
+        SliderKind::Volume => "Volume",
+        SliderKind::Brightness => "Brightness",
     }
 }
 

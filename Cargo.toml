@@ -17,7 +17,7 @@ rdm = { path = "../rdm", default-features = false }
 rlibadwaita = { path = "../rlibadwaita" }
 rmutter = { path = "../rmutter" }
 runome-settings-daemon = { path = "../runome-settings-daemon", features = ["client"] }
-rtk = { path = "../rtk" }
+rtk = { path = "../rtk", features = ["reader"] }
 rustix = { version = "1", features = ["process", "time"] }
 serde = { version = "1", features = ["derive"] }
 tracing = "0.1"

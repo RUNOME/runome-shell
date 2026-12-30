@@ -1,10 +1,14 @@
 //! What every dialog in the middle of the screen has in common.
 
 use rmutter::Texture;
-use rtk::{Align, Canvas, Point, Rect, Size, TextStyle, Weight};
+use rtk::{
+    Align, Canvas, Point, Rect, Size, TextStyle, Weight,
+    reader::{Caret, PartKind, ReadableText},
+};
 
 use crate::{
     painter::{Painter, TEXT_SIZE},
+    prompt::Entered,
     scene::Scene,
     targets::Target,
 };
@@ -48,6 +52,70 @@ impl<'a> Buttons<'a> {
             cancel: "Cancel",
             confirm,
             is_ready: true,
+        }
+    }
+}
+
+/// What a question says to people who cannot see it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spoken {
+    pub title: String,
+    pub body: String,
+    pub field: Option<SpokenField>,
+    /// What went wrong or is worth knowing.
+    pub note: String,
+    pub cancel: String,
+    pub confirm: String,
+}
+
+/// A field for the answer to a question.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpokenField {
+    pub name: String,
+    pub entered: Entered,
+}
+
+impl SpokenField {
+    /// Returns the field with its text, which is only dots for a secret.
+    pub fn kind(&self) -> PartKind {
+        let (line, is_secret) = match &self.entered {
+            Entered::Dots(count) => ("•".repeat(*count), true),
+            Entered::Text(text) => (text.clone(), false),
+        };
+        let caret = Caret {
+            line: 0,
+            letter: line.chars().count(),
+        };
+        let text = ReadableText {
+            lines: vec![line],
+            caret,
+            anchor: caret,
+        };
+        if is_secret {
+            PartKind::SecretField(text)
+        } else {
+            PartKind::Field(text)
+        }
+    }
+}
+
+impl Spoken {
+    /// Describes a question with the usual buttons.
+    pub fn new(title: &str, body: String, confirm: &str) -> Self {
+        Self {
+            title: title.to_owned(),
+            body,
+            field: None,
+            note: String::new(),
+            cancel: "Cancel".to_owned(),
+            confirm: confirm.to_owned(),
+        }
+    }
+
+    pub fn text_field(name: &str, text: &str) -> SpokenField {
+        SpokenField {
+            name: name.to_owned(),
+            entered: Entered::Text(text.to_owned()),
         }
     }
 }

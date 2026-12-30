@@ -26,6 +26,7 @@ use self::{
     stream::RunningStream,
 };
 use crate::{
+    dialog_parts::Spoken,
     notifications::Notification,
     painter::{Cached, Painter},
     permission::Wake,
@@ -348,6 +349,23 @@ impl Sharing {
             position: (!is_window).then_some((area.loc.x, area.loc.y)),
             size: (area.size.w, area.size.h),
         })
+    }
+
+    /// Returns what the open question says.
+    pub fn spoken(&self) -> Option<Spoken> {
+        let access = self.access.as_ref().map(AccessQuestion::spoken);
+        access.or_else(|| Some(self.question.as_ref()?.chooser.spoken()))
+    }
+
+    /// Returns the name of something that can be shared and whether it is chosen.
+    pub fn spoken_choice(&self, number: usize) -> Option<(&str, bool)> {
+        self.question.as_ref()?.chooser.spoken_choice(number)
+    }
+
+    pub fn is_remembered(&self) -> bool {
+        self.question
+            .as_ref()
+            .is_some_and(|question| question.chooser.is_remembered())
     }
 
     pub fn paint(

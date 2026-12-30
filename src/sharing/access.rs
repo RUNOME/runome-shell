@@ -10,7 +10,7 @@ use zbus::{ObjectServer, OwnedObjectPath, Type, as_variant::optional};
 
 use super::portal::{CANCELLED, CHOSEN, Reporter, SharingEvent, answered};
 use crate::{
-    dialog_parts::{self, BUTTON_HEIGHT, Buttons, PADDING, TITLE_HEIGHT, draw_frame},
+    dialog_parts::{self, BUTTON_HEIGHT, Buttons, PADDING, Spoken, TITLE_HEIGHT, draw_frame},
     notifications,
     painter::{Cached, Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
     scene::Scene,
@@ -62,6 +62,15 @@ impl AccessQuestion {
         Self {
             request,
             opened: Instant::now(),
+        }
+    }
+
+    /// Returns what the question says.
+    pub fn spoken(&self) -> Spoken {
+        let words = &self.request.words;
+        Spoken {
+            cancel: words.deny.clone(),
+            ..Spoken::new(&words.title, format!("{} {}", words.subtitle, words.body), &words.grant)
         }
     }
 

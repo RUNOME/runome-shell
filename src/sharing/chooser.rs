@@ -5,7 +5,7 @@ use rtk::{Align, Canvas, Color, Point, Rect, Size, TextStyle, apps::AppSystem};
 
 use super::portal::Wish;
 use crate::{
-    dialog_parts::{self, BUTTON_HEIGHT, Buttons, PADDING, TITLE_HEIGHT, draw_frame},
+    dialog_parts::{self, BUTTON_HEIGHT, Buttons, PADDING, Spoken, TITLE_HEIGHT, draw_frame},
     painter::{Cached, Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
     scene::Scene,
     targets::Target,
@@ -34,6 +34,7 @@ const GRID_SIZE: Size = Size::new(
 );
 const WIDTH: f32 = GRID_SIZE.width + PADDING * 2.0;
 const HEIGHT: f32 = GRID_TOP + GRID_SIZE.height + GRID_MARGIN + BUTTON_HEIGHT + PADDING;
+const TITLE: &str = "Share the Screen";
 const MEMORY_HEIGHT: f32 = 36.0;
 const CHECK_SIZE: f32 = 20.0;
 const CHECK_RADIUS: f32 = 6.0;
@@ -271,6 +272,25 @@ impl Chooser {
         self.choices.iter().enumerate().skip(first).take(COLUMNS * ROWS_IN_VIEW)
     }
 
+    fn message(&self) -> String {
+        if self.choices.is_empty() {
+            format!("{} wants to see a window, but none is open.", self.asker)
+        } else {
+            format!("Choose what {} may see.", lower_first(&self.asker))
+        }
+    }
+
+    /// Returns what the question says.
+    pub fn spoken(&self) -> Spoken {
+        Spoken::new(TITLE, self.message(), "Share")
+    }
+
+    /// Returns the name of a choice and whether it is chosen.
+    pub fn spoken_choice(&self, number: usize) -> Option<(&str, bool)> {
+        let choice = self.choices.get(number)?;
+        Some((&choice.name, self.selected.contains(&choice.source)))
+    }
+
     fn content(&self, look: Look, hovered: Option<Target>) -> Content {
         let tiles = self.in_view().map(|(number, choice)| Tile {
             name: choice.name.clone(),
@@ -281,11 +301,7 @@ impl Chooser {
         });
         Content {
             look,
-            message: if self.choices.is_empty() {
-                format!("{} wants to see a window, but none is open.", self.asker)
-            } else {
-                format!("Choose what {} may see.", lower_first(&self.asker))
-            },
+            message: self.message(),
             tiles: tiles.collect(),
             first_row: self.first_row,
             row_count: self.row_count(),
@@ -414,7 +430,7 @@ fn draw(content: &Content, painter: &mut Painter) -> Texture {
         ..Buttons::confirm("Share")
     };
     let size = dialog_size(content.memory.is_some());
-    let mut canvas = draw_frame(size, "Share the Screen", buttons, content.hovered, painter);
+    let mut canvas = draw_frame(size, TITLE, buttons, content.hovered, painter);
     let top = Point::new(PADDING, PADDING + TITLE_HEIGHT + MESSAGE_SPACING);
     let message = Rect::new(top.x, top.y, GRID_SIZE.width, MESSAGE_HEIGHT);
     let style = TextStyle::new(TEXT_SIZE, palette.dim_text).align(Align::Center);

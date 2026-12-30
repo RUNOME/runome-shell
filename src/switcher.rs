@@ -87,6 +87,11 @@ impl Switcher {
         self.selected = (self.selected + step) % count;
     }
 
+    /// Returns what the switcher is at while it is open.
+    pub fn selected(&self) -> Option<&SwitcherItem> {
+        self.items.get(self.selected)
+    }
+
     /// Closes the switcher and returns what was chosen.
     pub fn finish(&mut self) -> Option<Choice> {
         let chosen = self.items.get(self.selected).map(|item| item.choice.clone());

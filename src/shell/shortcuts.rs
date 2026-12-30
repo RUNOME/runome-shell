@@ -447,7 +447,7 @@ impl RunomeShell {
     }
 
     /// Marks a part of the desktop the way the pointer does.
-    fn go_to(&mut self, target: Option<Target>) {
+    pub(super) fn go_to(&mut self, target: Option<Target>) {
         self.shortcuts.key_target = target;
         self.hovered = target;
     }

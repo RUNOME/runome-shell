@@ -11,7 +11,7 @@ use super::{
     helper::{Helper, HelperMessage, HelperPlaces},
 };
 use crate::{
-    dialog_parts::{self, Buttons, PADDING, TITLE_HEIGHT, draw_frame},
+    dialog_parts::{self, Buttons, PADDING, Spoken, SpokenField, TITLE_HEIGHT, draw_frame},
     notifications,
     painter::{Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
     prompt::{Entered, FIELD_SIZE, draw_field},
@@ -19,6 +19,7 @@ use crate::{
     typing,
 };
 
+const TITLE: &str = "Password Required";
 pub const SIZE: Size = Size::new(440.0, 332.0);
 const LINE_SPACING: f32 = 8.0;
 const MESSAGE_HEIGHT: f32 = 66.0;
@@ -179,6 +180,19 @@ impl PermissionDialog {
         self.request.finish(is_allowed);
     }
 
+    /// Returns what the question says, without the secret.
+    pub fn spoken(&self, look: Look, is_caps_lock_on: bool) -> Spoken {
+        let content = self.content(look, None, is_caps_lock_on);
+        Spoken {
+            field: Some(SpokenField {
+                name: content.hint,
+                entered: content.entered,
+            }),
+            note: content.note,
+            ..Spoken::new(TITLE, content.message, content.confirm_name)
+        }
+    }
+
     pub fn content(&self, look: Look, hovered: Option<Target>, is_caps_lock_on: bool) -> Content {
         let (hint, is_secret) = match &self.stage {
             Stage::Waiting => ("Checking…", true),
@@ -214,10 +228,9 @@ impl PermissionDialog {
 
 pub fn draw(content: &Content, painter: &mut Painter) -> Texture {
     let palette = painter.palette();
-    let title = "Password Required";
     let mut canvas = draw_frame(
         SIZE,
-        title,
+        TITLE,
         Buttons::confirm(content.confirm_name),
         content.hovered,
         painter,
