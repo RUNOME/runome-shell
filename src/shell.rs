@@ -19,7 +19,7 @@ use rtk::{
 };
 use runome_settings_daemon::{
     Settings,
-    client::{SettingsLink, bluetooth::BluetoothRequest},
+    client::{SettingsLink, awake::AwakeState, bluetooth::BluetoothRequest},
     screens::{ScreenSettings, Side, Turn},
     settings::{MAX_POINTER_SPEED, layout_parts},
 };
@@ -32,7 +32,7 @@ use crate::{
     devices::{Devices, players::PlayerCommand},
     end_dialog::{EndDialog, EndDialogPicture},
     layout::{PANEL_HEIGHT, stage, to_rect},
-    level_popup::{LevelContent, LevelPopup},
+    level_popup::{LevelContent, LevelPopup, PopupDetail},
     lock_screen::{LockScreen, Surroundings},
     login::{LoginEvent, LoginWatch},
     menus::{CalendarContent, Menu, Menus, message_area},
@@ -56,6 +56,11 @@ use crate::{
     until_next_minute,
 };
 
+/// Tells how to get back the keys that a program took.
+const SHORTCUTS_GIVEN: LevelContent = LevelContent {
+    symbol: "input-keyboard-symbolic",
+    detail: PopupDetail::Text("Press Super + Escape to use the desktop’s shortcuts"),
+};
 /// How often the battery and network are read.
 const STATUS_INTERVAL: Duration = Duration::from_secs(10);
 /// How much one press of a key changes the volume or brightness.
@@ -173,6 +178,7 @@ fn screen_preference(chosen: &ScreenSettings) -> ScreenPreference {
             height_px: mode.height_px,
             refresh_mhz: mode.refresh_mhz,
         }),
+        has_fixed_refresh: chosen.has_fixed_refresh,
     }
 }
 
@@ -314,7 +320,7 @@ impl RunomeShell {
             MediaKey::VolumeUp | MediaKey::VolumeDown | MediaKey::Mute => {
                 devices.sound.state().speaker.map(|speaker| LevelContent {
                     symbol: speaker.symbol(),
-                    level: Some(if speaker.is_muted { 0.0 } else { speaker.volume }),
+                    detail: PopupDetail::Level(if speaker.is_muted { 0.0 } else { speaker.volume }),
                 })
             }
             MediaKey::MicrophoneMute => devices.sound.state().microphone.map(|microphone| LevelContent {
@@ -323,11 +329,11 @@ impl RunomeShell {
                 } else {
                     "microphone-sensitivity-high-symbolic"
                 },
-                level: None,
+                detail: PopupDetail::Nothing,
             }),
             MediaKey::BrightnessUp | MediaKey::BrightnessDown => devices.brightness.level().map(|level| LevelContent {
                 symbol: "display-brightness-symbolic",
-                level: Some(level),
+                detail: PopupDetail::Level(level),
             }),
             MediaKey::PlayPause | MediaKey::NextTrack | MediaKey::PreviousTrack | MediaKey::Stop => None,
         }
@@ -513,10 +519,18 @@ impl RunomeShell {
 
     /// Returns the time until the computer sleeps by itself, or nothing when it does not.
     fn until_suspend(&self, compositor: &Compositor) -> Option<Duration> {
-        let may_suspend = self.role.owns_screen && self.session.is_some() && !self.has_suspended;
+        let is_prevented = self.awake_wishes().prevents_sleep;
+        let may_suspend = self.role.owns_screen && self.session.is_some() && !self.has_suspended && !is_prevented;
         let settings = self.settings_link.as_ref()?.settings();
         let suspend_after = settings.suspend_after().filter(|_| may_suspend)?;
         Some(suspend_after.saturating_sub(compositor.idle_time()))
+    }
+
+    /// Returns what programs ask for over the session.
+    fn awake_wishes(&self) -> AwakeState {
+        self.devices
+            .as_ref()
+            .map_or_else(AwakeState::default, |devices| *devices.awake.state())
     }
 
     /// Lets the computer sleep once each time nobody uses it for long.
@@ -1365,6 +1379,9 @@ impl Shell for RunomeShell {
         self.follow_settings(compositor);
         self.follow_apps();
         self.refresh_status(now);
+        if self.awake_wishes().keeps_screen_on {
+            compositor.note_use();
+        }
         self.title_bars.keep(|id| compositor.window(id).is_some());
         let was_locked = self.lock_screen.is_some();
         self.follow_lock(compositor);
@@ -1739,6 +1756,10 @@ impl Shell for RunomeShell {
                 self.overview.scroll_to_workspace(compositor.workspaces().active());
             }
         }
+    }
+
+    fn shortcuts_given(&mut self, _compositor: &mut Compositor) {
+        self.level_popup.show(SHORTCUTS_GIVEN, Instant::now());
     }
 
     fn picture_taken(&mut self, compositor: &mut Compositor, picture: Option<Picture>) {

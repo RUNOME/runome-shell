@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use rlibadwaita::{Animation, Easing};
 use rmutter::Texture;
-use rtk::{Rect, Size};
+use rtk::{Rect, Size, TextStyle};
 
 use crate::{
     painter::{Cached, Look, Painter},
@@ -13,16 +13,45 @@ use crate::{
 };
 
 const SHOW_TIME: Duration = Duration::from_millis(1500);
+const READING_TIME: Duration = Duration::from_secs(4);
 const FADE_TIME: Duration = Duration::from_millis(150);
 const POPUP_SIZE: Size = Size::new(240.0, 52.0);
 /// A popup without a level only holds its symbol.
 const SMALL_SIZE: Size = Size::new(76.0, 52.0);
+const TEXT_SIZE: Size = Size::new(450.0, 52.0);
 const BOTTOM_MARGIN: f32 = 80.0;
+
+/// What a popup shows next to its symbol.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PopupDetail {
+    Nothing,
+    Level(f32),
+    Text(&'static str),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LevelContent {
     pub symbol: &'static str,
-    pub level: Option<f32>,
+    pub detail: PopupDetail,
+}
+
+impl LevelContent {
+    fn size(&self) -> Size {
+        match self.detail {
+            PopupDetail::Nothing => SMALL_SIZE,
+            PopupDetail::Level(_) => POPUP_SIZE,
+            PopupDetail::Text(_) => TEXT_SIZE,
+        }
+    }
+
+    /// Returns how long the popup stays, which is longer if there is something to read.
+    fn show_time(&self) -> Duration {
+        if matches!(self.detail, PopupDetail::Text(_)) {
+            READING_TIME
+        } else {
+            SHOW_TIME
+        }
+    }
 }
 
 pub struct LevelPopup {
@@ -54,8 +83,9 @@ impl LevelPopup {
 
     /// Returns how long the popup stays if no key is pressed.
     pub fn until_change(&self, now: Instant) -> Option<Duration> {
-        let is_staying = self.content.is_some() && self.fade.target() > 0.0;
-        is_staying.then(|| SHOW_TIME.saturating_sub(now.saturating_duration_since(self.shown_since)))
+        let content = self.content.filter(|_| self.fade.target() > 0.0)?;
+        let shown = now.saturating_duration_since(self.shown_since);
+        Some(content.show_time().saturating_sub(shown))
     }
 
     pub fn paint(&mut self, screen: Size, now: Instant, painter: &mut Painter, scene: &mut Scene) {
@@ -70,11 +100,7 @@ impl LevelPopup {
             self.content = None;
             return;
         }
-        let size = if content.level.is_some() {
-            POPUP_SIZE
-        } else {
-            SMALL_SIZE
-        };
+        let size = content.size();
         let texture = self
             .picture
             .get((painter.look, content), |(_, content)| draw(content, size, painter));
@@ -93,19 +119,30 @@ fn draw(content: &LevelContent, size: Size, painter: &mut Painter) -> Texture {
     const MARGIN: f32 = 20.0;
     const SPACING: f32 = 14.0;
     const BAR_HEIGHT: f32 = 6.0;
+    const TEXT_POINTS: f32 = 14.0;
     let mut canvas = painter.popover(size, size.height / 2.0);
     let middle = size.height / 2.0;
-    let symbol_x = if content.level.is_some() {
-        MARGIN
-    } else {
+    let symbol_x = if content.detail == PopupDetail::Nothing {
         (size.width - SYMBOL_SIZE) / 2.0
+    } else {
+        MARGIN
     };
     let symbol = Rect::new(symbol_x, middle - SYMBOL_SIZE / 2.0, SYMBOL_SIZE, SYMBOL_SIZE);
     painter.symbol(&mut canvas, content.symbol, symbol, painter.palette().text);
-    if let Some(level) = content.level {
-        let x = symbol.right() + SPACING;
-        let bar = Rect::new(x, middle - BAR_HEIGHT / 2.0, size.width - MARGIN - x, BAR_HEIGHT);
-        draw_level(&mut canvas, painter, bar, level);
+    let x = symbol.right() + SPACING;
+    let width = size.width - MARGIN - x;
+    match content.detail {
+        PopupDetail::Nothing => {}
+        PopupDetail::Level(level) => {
+            let bar = Rect::new(x, middle - BAR_HEIGHT / 2.0, width, BAR_HEIGHT);
+            draw_level(&mut canvas, painter, bar, level);
+        }
+        PopupDetail::Text(text) => {
+            let style = TextStyle::new(TEXT_POINTS, painter.palette().text);
+            painter
+                .text
+                .draw(&mut canvas, text, Rect::new(x, 0.0, width, size.height), style);
+        }
     }
     Texture::new(&canvas)
 }
@@ -118,7 +155,7 @@ mod tests {
     fn every_key_press_starts_the_time_again() {
         const MUTED: LevelContent = LevelContent {
             symbol: "audio-volume-muted-symbolic",
-            level: None,
+            detail: PopupDetail::Nothing,
         };
         let start = Instant::now();
         let mut popup = LevelPopup::new();
