@@ -649,7 +649,26 @@ impl RnomeShell {
         self.cards.keep(&self.tray);
     }
 
-    fn report_closed(&self, id: u32, reason: CloseReason) {
+    /// Asks about programs that run without a window.
+    fn follow_background(&mut self, compositor: &Compositor, now: Instant) {
+        let Some(sharing) = &mut self.sharing else {
+            return;
+        };
+        let messages = sharing.follow_background(compositor, &self.apps);
+        for id in sharing.background.outdated() {
+            self.close_notification(id, CloseReason::ClosedByProgram);
+        }
+        for message in messages {
+            for old in self.tray.add(message, now) {
+                self.report_closed(old, CloseReason::Expired);
+            }
+        }
+    }
+
+    fn report_closed(&mut self, id: u32, reason: CloseReason) {
+        if let Some(sharing) = &mut self.sharing {
+            sharing.background.answer(id, None);
+        }
         if let Some(notices) = &self.notices {
             notices.closed(id, reason);
         }
@@ -676,6 +695,9 @@ impl RnomeShell {
             return;
         };
         let is_resident = notification.is_resident;
+        if let Some(sharing) = &mut self.sharing {
+            sharing.background.answer(id, Some(key));
+        }
         if let Some(notices) = &self.notices {
             notices.action_invoked(id, key);
         }
@@ -1184,9 +1206,10 @@ impl Shell for RnomeShell {
         self.follow_lock(compositor);
         self.follow_idle_time(compositor);
         self.follow_pictures(compositor, now);
-        self.follow_notifications(compositor, now);
         self.follow_permissions();
         self.follow_sharing(compositor);
+        self.follow_background(compositor, now);
+        self.follow_notifications(compositor, now);
         self.follow_keyboard(compositor);
         compositor.redraw_after(self.next_paint(compositor, &clock));
         if self.lock_screen.is_some() {

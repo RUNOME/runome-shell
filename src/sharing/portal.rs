@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     io,
-    sync::{Mutex, PoisonError, mpsc::Sender},
+    sync::{Arc, Mutex, PoisonError, mpsc::Sender},
     thread,
 };
 
@@ -20,6 +20,7 @@ use zbus::{
 
 use super::{
     access::{AccessPortal, AccessRequest},
+    background::{AppStates, BackgroundPortal, BackgroundRequest},
     picture_portal::PicturePortal,
 };
 use crate::{permission::Wake, screenshot::PictureRequest};
@@ -80,6 +81,7 @@ pub enum SharingEvent {
     /// A program wants a picture or a color of the screen.
     PictureAsked(PictureRequest),
     AccessAsked(AccessRequest),
+    BackgroundAsked(BackgroundRequest),
     /// The program looks no longer.
     SessionClosed(String),
     /// The stream with this number ended.
@@ -93,22 +95,33 @@ struct Ending {
     is_news: bool,
 }
 
-/// Ends sessions of programs.
-#[derive(Clone)]
-pub struct SessionCloser(mpsc::UnboundedSender<Ending>);
+/// What the desktop wants the portal to do.
+enum Errand {
+    End(Ending),
+    AppsChanged,
+}
 
-impl SessionCloser {
+/// Sends news of the desktop to programs.
+#[derive(Clone)]
+pub struct PortalLink(mpsc::UnboundedSender<Errand>);
+
+impl PortalLink {
     /// Tells a program that it cannot see the screen any longer.
     pub fn close(&self, session: &str) {
         match OwnedObjectPath::try_from(session) {
-            Ok(session) => self.send(Ending { session, is_news: true }),
+            Ok(session) => self.send(Errand::End(Ending { session, is_news: true })),
             Err(error) => warn!(%error, "A program chose a name for its session that is not valid"),
         }
     }
 
-    fn send(&self, ending: Ending) {
-        if self.0.unbounded_send(ending).is_err() {
-            info!("The portal ended before the session");
+    /// Tells the portal to ask again which programs have windows.
+    pub fn apps_changed(&self) {
+        self.send(Errand::AppsChanged);
+    }
+
+    fn send(&self, errand: Errand) {
+        if self.0.unbounded_send(errand).is_err() {
+            info!("The portal ended before the desktop");
         }
     }
 }
@@ -211,17 +224,17 @@ pub(super) async fn answered<T>(
 struct SessionObject {
     path: OwnedObjectPath,
     reporter: Reporter,
-    closer: SessionCloser,
+    closer: PortalLink,
 }
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.Session")]
 impl SessionObject {
     fn close(&self) {
         self.reporter.report(SharingEvent::SessionClosed(self.path.to_string()));
-        self.closer.send(Ending {
+        self.closer.send(Errand::End(Ending {
             session: self.path.clone(),
             is_news: false,
-        });
+        }));
     }
 
     #[zbus(signal)]
@@ -235,7 +248,7 @@ impl SessionObject {
 
 struct ScreenCast {
     reporter: Reporter,
-    closer: SessionCloser,
+    closer: PortalLink,
     /// What the program of each session wants to see.
     wishes: Mutex<HashMap<OwnedObjectPath, Wish>>,
 }
@@ -352,9 +365,9 @@ impl ScreenCast {
 }
 
 /// Starts to answer programs and returns what ends their sessions.
-pub fn start(events: Sender<SharingEvent>, wake: Wake) -> io::Result<SessionCloser> {
-    let (sender, endings) = mpsc::unbounded();
-    let closer = SessionCloser(sender);
+pub fn start(events: Sender<SharingEvent>, wake: Wake, states: Arc<Mutex<AppStates>>) -> io::Result<PortalLink> {
+    let (sender, errands) = mpsc::unbounded();
+    let closer = PortalLink(sender);
     let screen_cast = ScreenCast {
         reporter: Reporter { events, wake },
         closer: closer.clone(),
@@ -363,27 +376,41 @@ pub fn start(events: Sender<SharingEvent>, wake: Wake) -> io::Result<SessionClos
     thread::Builder::new()
         .name("sharing portal".to_owned())
         .spawn(move || {
-            if let Err(error) = zbus::block_on(serve(screen_cast, endings)) {
+            if let Err(error) = zbus::block_on(serve(screen_cast, states, errands)) {
                 warn!(%error, "Programs cannot ask to see the screen");
             }
         })?;
     Ok(closer)
 }
 
-async fn serve(screen_cast: ScreenCast, mut endings: mpsc::UnboundedReceiver<Ending>) -> zbus::Result<()> {
+async fn serve(
+    screen_cast: ScreenCast,
+    states: Arc<Mutex<AppStates>>,
+    mut errands: mpsc::UnboundedReceiver<Errand>,
+) -> zbus::Result<()> {
+    let background = BackgroundPortal {
+        reporter: screen_cast.reporter.clone(),
+        states,
+    };
     let access = AccessPortal(screen_cast.reporter.clone());
     let pictures = PicturePortal(screen_cast.reporter.clone());
     let bus = connection::Builder::session()
         .serve_at(PATH, screen_cast)
         .serve_at(PATH, pictures)
         .serve_at(PATH, access)
+        .serve_at(PATH, background)
         .name(NAME)
         .build()
         .await?;
     info!("Programs can ask to see the screen");
-    while let Some(ending) = endings.next().await {
-        if let Err(error) = end_session(&bus, &ending).await {
-            warn!(%error, "A session could not be closed");
+    let emitter = SignalEmitter::new(&bus, PATH)?;
+    while let Some(errand) = errands.next().await {
+        let done = match errand {
+            Errand::End(ending) => end_session(&bus, &ending).await,
+            Errand::AppsChanged => BackgroundPortal::running_applications_changed(&emitter).await,
+        };
+        if let Err(error) = done {
+            warn!(%error, "Programs did not hear what changed");
         }
     }
     Ok(())
@@ -457,7 +484,7 @@ mod tests {
                     events,
                     wake: std::sync::Arc::new(|| {}),
                 },
-                closer: SessionCloser(sender),
+                closer: PortalLink(sender),
             };
             let old = server.object_server().at(&session, object).await;
             assert!(old.expect("the path is free").is_none());

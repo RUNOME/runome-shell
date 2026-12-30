@@ -1,6 +1,7 @@
 //! Lets other programs see a screen or window, but only what the user chose and only until the user stops it.
 
 mod access;
+mod background;
 mod chooser;
 mod frames;
 mod picture_portal;
@@ -19,11 +20,13 @@ use tracing::{error, info};
 
 use self::{
     access::{AccessQuestion, AccessRequest},
+    background::{Background, BackgroundRequest},
     chooser::{Chooser, Content},
-    portal::{ChosenStream, SessionCloser, ShareRequest, SharingEvent},
+    portal::{ChosenStream, PortalLink, ShareRequest, SharingEvent},
     stream::RunningStream,
 };
 use crate::{
+    notifications::Notification,
     painter::{Cached, Painter},
     permission::Wake,
     scene::Scene,
@@ -50,10 +53,12 @@ pub struct Sharing {
     events: Receiver<SharingEvent>,
     sender: Sender<SharingEvent>,
     wake: Wake,
-    closer: SessionCloser,
+    portal_link: PortalLink,
     waiting: VecDeque<ShareRequest>,
     waiting_pictures: VecDeque<PictureRequest>,
     waiting_access: VecDeque<AccessRequest>,
+    waiting_background: Vec<BackgroundRequest>,
+    pub background: Background,
     question: Option<Question>,
     access: Option<AccessQuestion>,
     access_picture: Cached<access::Content>,
@@ -65,15 +70,18 @@ pub struct Sharing {
 impl Sharing {
     pub fn start(wake: Wake) -> io::Result<Self> {
         let (sender, events) = channel();
-        let closer = portal::start(sender.clone(), wake.clone())?;
+        let background = Background::default();
+        let portal_link = portal::start(sender.clone(), wake.clone(), background.states())?;
         Ok(Self {
             events,
             sender,
             wake,
-            closer,
+            portal_link,
             waiting: VecDeque::new(),
             waiting_pictures: VecDeque::new(),
             waiting_access: VecDeque::new(),
+            waiting_background: Vec::new(),
+            background,
             question: None,
             access: None,
             access_picture: Cached::default(),
@@ -98,6 +106,7 @@ impl Sharing {
             match event {
                 SharingEvent::Asked(request) => self.waiting.push_back(request),
                 SharingEvent::AccessAsked(request) => self.waiting_access.push_back(request),
+                SharingEvent::BackgroundAsked(request) => self.waiting_background.push(request),
                 SharingEvent::PictureAsked(request) => self.waiting_pictures.push_back(request),
                 SharingEvent::SessionClosed(session) => {
                     self.forget(|request| request.session == session);
@@ -116,6 +125,19 @@ impl Sharing {
                 .update(chooser::choices(compositor, question.request.wish));
         }
         is_new
+    }
+
+    /// Follows the windows of programs and returns messages about programs that run without one.
+    pub fn follow_background(&mut self, compositor: &Compositor, apps: &AppSystem) -> Vec<Notification> {
+        self.background.follow_windows(compositor, apps, &self.portal_link);
+        let requests = self.waiting_background.drain(..);
+        requests
+            .map(|request| {
+                let app = apps.position(&request.app_id).map(|index| &apps.apps()[index]);
+                let icon = app.map_or_else(|| request.app_id.clone(), |app| app.icon.clone());
+                self.background.ask(request, icon)
+            })
+            .collect()
     }
 
     /// Returns the next program that wants a picture or a color, once there is room for a question.
@@ -161,7 +183,7 @@ impl Sharing {
         };
         self.stop(compositor, |share| share.number == number);
         if !self.active.iter().any(|share| share.session == session) {
-            self.closer.close(&session);
+            self.portal_link.close(&session);
         }
     }
 
@@ -171,7 +193,7 @@ impl Sharing {
         sessions.dedup();
         self.stop(compositor, |_| true);
         for session in sessions {
-            self.closer.close(&session);
+            self.portal_link.close(&session);
         }
     }
 
