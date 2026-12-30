@@ -6,7 +6,7 @@ use std::{
 };
 
 use rlibadwaita::{Animation, Easing};
-use rmutter::{Compositor, Texture, WindowId};
+use rmutter::{Compositor, Texture, TypedText, WindowId};
 use rtk::{Align, Color, Point, Rect, Size, TextStyle, apps::AppSystem};
 
 use crate::{
@@ -50,8 +50,12 @@ pub struct Overview {
     scroll: Animation,
     page: Animation,
     pub query: String,
+    /// Text the input method can still change.
+    unfinished: String,
+    /// Where the typed text ends in the search entry.
+    caret_x: f32,
     pub selected_result: usize,
-    search_entry: Cached<(Look, String)>,
+    search_entry: Cached<(Look, String, String)>,
     dash: Cached<DashContent>,
     tiles: HashMap<usize, Cached<(Look, bool)>>,
     dots: Cached<(Look, usize, usize)>,
@@ -104,6 +108,8 @@ impl Overview {
             scroll: Animation::resting_at(0.0, SCROLL_DURATION, Easing::OutCubic),
             page: Animation::resting_at(0.0, SCROLL_DURATION, Easing::OutCubic),
             query: String::new(),
+            unfinished: String::new(),
+            caret_x: 0.0,
             selected_result: 0,
             search_entry: Cached::default(),
             dash: Cached::default(),
@@ -139,12 +145,21 @@ impl Overview {
             self.page.jump_to(0.0);
         }
         self.query.clear();
+        self.unfinished.clear();
         self.selected_result = 0;
         self.stage.animate_to(target, Instant::now());
     }
 
     pub fn hide(&mut self) {
         self.show(stage::DESKTOP);
+    }
+
+    /// Draws everything about applications again after some were installed or removed.
+    pub fn forget_apps(&mut self) {
+        self.tiles.clear();
+        self.icons.clear();
+        self.dash = Cached::default();
+        self.selected_result = 0;
     }
 
     pub fn scroll_to_workspace(&mut self, index: usize) {
@@ -170,6 +185,21 @@ impl Overview {
     pub fn type_character(&mut self, character: char) {
         self.query.push(character);
         self.selected_result = 0;
+    }
+
+    /// Adds text from an input method.
+    pub fn type_text(&mut self, typed: TypedText) {
+        self.unfinished = typed.unfinished;
+        if !typed.finished.is_empty() {
+            self.query.push_str(&typed.finished);
+            self.selected_result = 0;
+        }
+    }
+
+    /// Returns where the next letter of a search goes.
+    pub fn caret(&self, screen: Size) -> Rect {
+        let entry = OverviewLayout::new(screen).search;
+        Rect::new(entry.x + self.caret_x, entry.y, 1.0, entry.height)
     }
 
     pub fn erase_character(&mut self) {
@@ -201,11 +231,14 @@ impl Overview {
     }
 
     fn paint_search_entry(&mut self, layout: &OverviewLayout, opacity: f32, painter: &mut Painter, scene: &mut Scene) {
-        let key = (painter.look, self.query.clone());
+        let key = (painter.look, self.query.clone(), self.unfinished.clone());
         let size = layout.search.size();
-        let texture = self
-            .search_entry
-            .get(key, |(_, query)| draw_search_entry(query, size, painter));
+        let caret_x = &mut self.caret_x;
+        let texture = self.search_entry.get(key, |(_, query, unfinished)| {
+            let (texture, end) = draw_search_entry(query, unfinished, size, painter);
+            *caret_x = end;
+            texture
+        });
         scene.picture(&texture, layout.search, opacity);
         scene.target(layout.search, Target::Search);
     }
@@ -608,11 +641,13 @@ fn draw_page_dots(pages: usize, current: usize, size: Size, painter: &Painter) -
     Texture::new(&canvas)
 }
 
-fn draw_search_entry(query: &str, size: Size, painter: &mut Painter) -> Texture {
+/// Draws the search entry and returns where its text ends.
+fn draw_search_entry(query: &str, unfinished: &str, size: Size, painter: &mut Painter) -> (Texture, f32) {
     const SYMBOL_SIZE: f32 = 16.0;
     const SYMBOL_MARGIN: f32 = 14.0;
     const TEXT_MARGIN: f32 = 10.0;
     const CURSOR_HEIGHT: f32 = 18.0;
+    const UNDERLINE_HEIGHT: f32 = 1.0;
     let palette = painter.dark_palette();
     let mut canvas = painter.canvas(size);
     canvas.fill_rounded(Rect::from_size(size), size.height / 2.0, palette.control);
@@ -625,17 +660,24 @@ fn draw_search_entry(query: &str, size: Size, painter: &mut Painter) -> Texture 
     painter.symbol(&mut canvas, "edit-find-symbolic", symbol, palette.dim_text);
     let x = symbol.right() + TEXT_MARGIN;
     let room = Rect::new(x, 0.0, size.width - x - SYMBOL_MARGIN, size.height);
-    if query.is_empty() {
+    if query.is_empty() && unfinished.is_empty() {
         let style = TextStyle::new(TEXT_SIZE, palette.dim_text);
         painter.text.draw(&mut canvas, "Type to search", room, style);
-        return Texture::new(&canvas);
+        return (Texture::new(&canvas), x);
     }
     let style = TextStyle::new(TEXT_SIZE, palette.text);
-    painter.text.draw(&mut canvas, query, room, style);
-    let width = painter.text.measure(query, style).width.min(room.width);
+    let text = format!("{query}{unfinished}");
+    painter.text.draw(&mut canvas, &text, room, style);
+    let start = painter.text.measure(query, style).width.min(room.width);
+    let width = painter.text.measure(&text, style).width.min(room.width);
+    let underline_y = (size.height + CURSOR_HEIGHT) / 2.0;
+    canvas.fill(
+        Rect::new(x + start, underline_y, width - start, UNDERLINE_HEIGHT),
+        palette.text,
+    );
     let cursor = Rect::new(x + width + 1.0, (size.height - CURSOR_HEIGHT) / 2.0, 1.0, CURSOR_HEIGHT);
     canvas.fill(cursor, palette.text);
-    Texture::new(&canvas)
+    (Texture::new(&canvas), cursor.x)
 }
 
 fn draw_close(is_hovered: bool, painter: &Painter) -> Texture {
@@ -663,6 +705,22 @@ mod tests {
         assert!(overview.is_searching());
         overview.hide();
         assert!(!overview.is_searching() && overview.query.is_empty());
+    }
+
+    #[test]
+    fn unfinished_text_is_replaced_and_not_searched_for() {
+        let mut overview = Overview::new();
+        let typed = |finished: &str, unfinished: &str| TypedText {
+            finished: finished.to_owned(),
+            unfinished: unfinished.to_owned(),
+        };
+        overview.type_text(typed("", "ni"));
+        assert!(!overview.is_searching());
+        overview.type_text(typed("你好", ""));
+        assert_eq!((overview.query.as_str(), overview.unfinished.as_str()), ("你好", ""));
+        overview.type_text(typed("", "ha"));
+        overview.hide();
+        assert!(overview.query.is_empty() && overview.unfinished.is_empty());
     }
 
     #[test]

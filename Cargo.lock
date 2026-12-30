@@ -2017,6 +2017,8 @@ dependencies = [
  "smithay",
  "smithay-drm-extras",
  "tracing",
+ "wayland-client",
+ "wayland-protocols",
  "x11rb",
  "xcursor",
 ]

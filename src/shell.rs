@@ -11,7 +11,7 @@ use rlibadwaita::ColorScheme;
 use rmutter::{
     Actor, Compositor, Finger, Insets, KeyPress, Keysym, Logical, MediaKey, MouseButton, Picture, PicturePart,
     Preferences, Rectangle, ScreenMode, ScreenPreference, ScreenSide, ScreenTurn, Shell, ShellAction, Texture,
-    TitleBar, WindowId,
+    TitleBar, TypedText, WindowId,
 };
 use rnome_settings_daemon::{
     Settings,
@@ -20,8 +20,8 @@ use rnome_settings_daemon::{
     settings::{MAX_POINTER_SPEED, layout_parts},
 };
 use rtk::{
-    Point, Rect, Size,
-    apps::{App, AppSystem},
+    IconLoader, Point, Rect, Size,
+    apps::{App, AppSystem, EntryFiles},
 };
 use tracing::{debug, error, warn};
 
@@ -70,6 +70,9 @@ pub struct Role {
 pub struct RnomeShell {
     painter: Painter,
     apps: AppSystem,
+    app_files: EntryFiles,
+    /// Whether the overview was open at the last frame.
+    was_overview_open: bool,
     background: Background,
     panel: Panel,
     menus: Menus,
@@ -185,7 +188,9 @@ impl RnomeShell {
         Self {
             painted_at: Instant::now(),
             painter: Painter::new(),
+            app_files: EntryFiles::find(),
             apps: AppSystem::load(),
+            was_overview_open: false,
             background: Background::new(wallpaper),
             panel: Panel::default(),
             menus: Menus::default(),
@@ -386,6 +391,25 @@ impl RnomeShell {
         if let Some(link) = &mut self.settings_link {
             link.change(|settings| settings.is_do_not_disturb = is_on);
         }
+    }
+
+    /// Reads the applications again when the overview opens and some were installed or removed.
+    fn follow_apps(&mut self) {
+        let is_open = self.overview.is_open();
+        let was_open = std::mem::replace(&mut self.was_overview_open, is_open);
+        if !is_open || was_open {
+            return;
+        }
+        let files = EntryFiles::find();
+        if files == self.app_files {
+            return;
+        }
+        self.app_files = files;
+        self.apps = AppSystem::load();
+        self.painter.icons = IconLoader::new();
+        self.overview.forget_apps();
+        self.hovered = None;
+        self.pressed = None;
     }
 
     fn follow_settings(&mut self, compositor: &mut Compositor) {
@@ -1153,6 +1177,7 @@ impl Shell for RnomeShell {
         self.screen = screen;
         self.painter.look.scale = scale;
         self.follow_settings(compositor);
+        self.follow_apps();
         self.refresh_status(now);
         self.title_bars.keep(|id| compositor.window(id).is_some());
         let was_locked = self.lock_screen.is_some();
@@ -1378,6 +1403,19 @@ impl Shell for RnomeShell {
             self.scroll_rest = 0.0;
         }
         true
+    }
+
+    fn text_place(&self) -> Option<Rect> {
+        let is_covered = self.lock_screen.is_some()
+            || self.has_dialog()
+            || self.screenshots.is_asking()
+            || self.switcher.is_open()
+            || self.menu.is_some();
+        (self.overview.is_open() && !is_covered).then(|| self.overview.caret(self.screen))
+    }
+
+    fn text_typed(&mut self, _compositor: &mut Compositor, typed: TypedText) {
+        self.overview.type_text(typed);
     }
 
     fn key(&mut self, compositor: &mut Compositor, press: KeyPress) {
