@@ -11,6 +11,8 @@ const BATTERY_SYMBOL_STEP: u32 = 10;
 pub struct Battery {
     pub percent: u32,
     pub is_charging: bool,
+    /// Whether the computer runs on it now.
+    pub is_discharging: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,9 +42,11 @@ impl Battery {
             if !is_battery || is_accessory {
                 return None;
             }
+            let status = read(&folder.join("status")).unwrap_or_default();
             Some(Self {
                 percent: read(&folder.join("capacity"))?.parse().ok()?,
-                is_charging: read(&folder.join("status")).is_some_and(|status| status == "Charging"),
+                is_charging: status == "Charging",
+                is_discharging: status == "Discharging",
             })
         })
     }
@@ -96,7 +100,11 @@ mod tests {
 
     #[test]
     fn battery_symbols_are_rounded_to_tens() {
-        let battery = |percent, is_charging| Battery { percent, is_charging };
+        let battery = |percent, is_charging| Battery {
+            percent,
+            is_charging,
+            is_discharging: !is_charging,
+        };
         assert_eq!(battery(84, false).symbol(), "battery-level-80-symbolic");
         assert_eq!(battery(96, true).symbol(), "battery-level-100-charging-symbolic");
         assert_eq!(battery(130, false).symbol(), "battery-level-100-symbolic");

@@ -21,6 +21,8 @@ const DOT_SPACING: f32 = 6.0;
 const PILL_WIDTH: f32 = 36.0;
 const SYMBOL_SIZE: f32 = 16.0;
 const SYMBOL_SPACING: f32 = 8.0;
+/// Between the symbol of the battery and its charge.
+const CHARGE_SPACING: f32 = 5.0;
 /// Free space between the sign that the screen is shared and the symbols.
 const SIGN_SPACING: f32 = 6.0;
 const IDLE_DOT_OPACITY: f32 = 0.5;
@@ -44,6 +46,8 @@ pub struct PanelContent {
     pub clock: String,
     /// The state of the computer, from left to right.
     pub symbols: Vec<String>,
+    /// The charge of the battery after its symbol.
+    pub charge: Option<String>,
     pub workspace_count: usize,
     pub active_workspace: usize,
     pub hovered: Option<Target>,
@@ -99,7 +103,10 @@ fn layout(content: &PanelContent, painter: &mut Painter) -> PanelLayout {
     let dots = content.workspace_count.saturating_sub(1) as f32 * (DOT_SIZE + DOT_SPACING) + PILL_WIDTH;
     let clock = painter.text.measure(&content.clock, clock_style()).width + NOTICE_ROOM * 2.0;
     let symbol_count = content.symbols.len() as f32;
-    let system = symbol_count * SYMBOL_SIZE + (symbol_count - 1.0) * SYMBOL_SPACING;
+    let charge = content.charge.as_ref().map_or(0.0, |charge| {
+        painter.text.measure(charge, clock_style()).width.ceil() + CHARGE_SPACING
+    });
+    let system = symbol_count * SYMBOL_SIZE + (symbol_count - 1.0) * SYMBOL_SPACING + charge;
     let button = |x: f32, inner: f32| Rect::new(x, 0.0, inner + BUTTON_PADDING * 2.0, PANEL_HEIGHT);
     let system_width = system + BUTTON_PADDING * 2.0;
     let system = button(content.width - EDGE_MARGIN - system_width, system);
@@ -186,7 +193,15 @@ fn draw(content: &PanelContent, places: &PanelLayout, painter: &mut Painter) -> 
     for name in &content.symbols {
         let rect = Rect::new(x, (PANEL_HEIGHT - SYMBOL_SIZE) / 2.0, SYMBOL_SIZE, SYMBOL_SIZE);
         painter.symbol(&mut canvas, name, rect, palette.text);
-        x += SYMBOL_SIZE + SYMBOL_SPACING;
+        x += SYMBOL_SIZE;
+        let charge = content.charge.as_ref().filter(|_| name.starts_with("battery-"));
+        if let Some(charge) = charge {
+            let width = painter.text.measure(charge, clock_style()).width.ceil();
+            let place = Rect::new(x + CHARGE_SPACING, 0.0, width, PANEL_HEIGHT);
+            painter.text.draw(&mut canvas, charge, place, clock_style());
+            x = place.right();
+        }
+        x += SYMBOL_SPACING;
     }
     Texture::new(&canvas)
 }

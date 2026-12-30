@@ -8,13 +8,14 @@ use runome_settings_daemon::client::{
     ServiceLink, awake::Awake, bluetooth::Bluetooth, network::WirelessNetwork, power_mode::PowerModes, sound::Sound,
 };
 
-use brightness::Brightness;
+use brightness::{Brightness, Light};
 use players::Players;
 
 /// Everything the system menu and the media keys change.
 pub struct Devices {
     pub sound: Sound,
     pub brightness: Brightness,
+    pub keyboard_light: Brightness,
     pub players: Players,
     pub network: ServiceLink<WirelessNetwork>,
     pub bluetooth: ServiceLink<Bluetooth>,
@@ -30,7 +31,8 @@ impl Devices {
         };
         Ok(Self {
             sound: Sound::start(wake())?,
-            brightness: Brightness::start()?,
+            brightness: Brightness::start(Light::Screen)?,
+            keyboard_light: Brightness::start(Light::Keyboard)?,
             players: Players::start()?,
             network: ServiceLink::start(wake())?,
             bluetooth: ServiceLink::start(wake())?,

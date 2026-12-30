@@ -253,6 +253,18 @@ impl AppGrid {
         }
     }
 
+    /// Returns the page in view, which may be between two, and the last page.
+    pub fn view(&self, area: Rect, apps: &AppSystem) -> (f32, f32) {
+        let count = items(apps, &self.folders).len();
+        let last = Grid::new(area, APP_TILE).page_count(count) - 1;
+        (self.page.value(Instant::now()), last as f32)
+    }
+
+    /// Moves the pages along with fingers.
+    pub fn move_to(&mut self, position: f32) {
+        self.page.jump_to(position);
+    }
+
     /// Goes to the next or previous page of the open folder, or of the grid.
     pub fn step_page(&mut self, is_forward: bool, (screen, area): (Size, Rect), apps: &AppSystem) {
         let step = |page: &mut Animation, last: usize| {

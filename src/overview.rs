@@ -6,7 +6,7 @@ use std::{
 };
 
 use rlibadwaita::{Animation, Easing};
-use rmutter::{Compositor, Logical, ManagedWindow, Rectangle, Texture, TypedText, WindowId};
+use rmutter::{Compositor, Logical, ManagedWindow, Rectangle, SwipeAxis, Texture, TypedText, WindowId};
 use rtk::{Align, Color, Point, Rect, Size, TextStyle, apps::AppSystem};
 
 use crate::{
@@ -16,6 +16,7 @@ use crate::{
     layout::{OverviewLayout, on_picture, picture_elsewhere, stage, to_rect},
     painter::{Cached, Look, Painter, TEXT_SIZE},
     scene::Scene,
+    swipe::{Moved, SwipeState},
     targets::Target,
     window_layout,
 };
@@ -150,6 +151,12 @@ impl Overview {
     }
 
     pub fn show(&mut self, target: f32) {
+        self.start_over();
+        self.stage.animate_to(target, Instant::now());
+    }
+
+    /// Forgets what was typed and opened.
+    fn start_over(&mut self) {
         if !self.is_open() {
             self.grid.start_over();
         }
@@ -157,7 +164,44 @@ impl Overview {
         self.query.clear();
         self.unfinished.clear();
         self.selected_result = 0;
-        self.stage.animate_to(target, Instant::now());
+    }
+
+    /// Lets fingers take hold of the view that lies in their direction.
+    pub fn take_hold(&mut self, axis: SwipeAxis, workspaces: usize, screen: Size, apps: &AppSystem) -> SwipeState {
+        let now = Instant::now();
+        match axis {
+            SwipeAxis::Vertical => {
+                let stage = self.stage.value(now);
+                self.start_over();
+                SwipeState::new(axis, Moved::Overview, stage, stage::APPS)
+            }
+            SwipeAxis::Horizontal if self.is_grid_open() => {
+                let (page, last) = self.grid.view(self.layout(screen).grid, apps);
+                SwipeState::new(axis, Moved::Pages, page, last)
+            }
+            SwipeAxis::Horizontal => {
+                let last = workspaces.saturating_sub(1) as f32;
+                SwipeState::new(axis, Moved::Workspaces, self.scroll.value(now), last)
+            }
+        }
+    }
+
+    /// Moves the view along with the fingers.
+    pub fn follow_fingers(&mut self, swipe: &mut SwipeState, steps: f32) {
+        let position = swipe.follow(steps);
+        match swipe.moved {
+            Moved::Workspaces => self.scroll.jump_to(position),
+            Moved::Pages => self.grid.move_to(position),
+            Moved::Overview => self.stage.jump_to(position),
+        }
+    }
+
+    /// Slides to a workspace that has another number now than when the fingers left.
+    pub fn settle_at_workspace(&mut self, old_number: f32, number: usize) {
+        let now = Instant::now();
+        let shift = number as f32 - old_number;
+        self.scroll.jump_to(self.scroll.value(now) + shift);
+        self.scroll.animate_to(number as f32, now);
     }
 
     pub fn hide(&mut self) {
@@ -530,6 +574,32 @@ mod tests {
 
     use super::*;
     use crate::layout::Grid;
+
+    const SCREEN: Size = Size::new(1600.0, 1000.0);
+
+    #[test]
+    fn fingers_open_the_overview_as_far_as_they_go() {
+        let mut overview = Overview::new();
+        overview.stage.jump_to(stage::DESKTOP);
+        let apps = AppSystem::from_apps(Vec::new());
+        let mut swipe = overview.take_hold(SwipeAxis::Vertical, 1, SCREEN, &apps);
+        overview.follow_fingers(&mut swipe, 0.4);
+        assert!((overview.openness(Instant::now()) - 0.4).abs() < f32::EPSILON);
+        overview.follow_fingers(&mut swipe, 5.0);
+        assert!(overview.is_grid_open());
+        overview.show(swipe.stop(None));
+        assert!(!overview.is_open());
+    }
+
+    #[test]
+    fn workspaces_slide_on_when_an_empty_one_before_them_goes_away() {
+        let mut overview = Overview::new();
+        overview.scroll.jump_to(1.7);
+        overview.settle_at_workspace(2.0, 1);
+        let shown = overview.scroll.value(Instant::now());
+        assert!((0.6..=1.0).contains(&shown), "{shown}");
+        assert_eq!(overview.scroll.target(), 1.0);
+    }
 
     #[test]
     fn typing_starts_a_search_and_closing_ends_it() {

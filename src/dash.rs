@@ -10,7 +10,6 @@ use runome_settings_daemon::{Settings, settings::DockPlace};
 use crate::{
     background::OVERVIEW_COLOR,
     layout::to_rect,
-    overview::SETTINGS_APP,
     painter::{Cached, Look, Painter},
     scene::Scene,
     targets::Target,
@@ -28,16 +27,6 @@ const EDGE_DISTANCE: f32 = 1.0;
 /// The most windows that get a dot of their own.
 const MAX_DOTS: usize = 4;
 const LABEL_MAX_WIDTH: f32 = 320.0;
-/// Applications in the bar before the user changes it, as desktop entry names of which the first installed one counts.
-const FAVORITES: &[&[&str]] = &[
-    &["firefox", "org.mozilla.firefox"],
-    &["org.runome.Nautilus", "org.gnome.Nautilus"],
-    &["org.gnome.Calendar"],
-    &["org.runome.TextEditor", "org.gnome.TextEditor"],
-    &["org.runome.Console", "org.gnome.Console"],
-    &[SETTINGS_APP, "org.gnome.Settings"],
-];
-
 /// The side of the screen the bar is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
@@ -272,6 +261,8 @@ pub struct Dash {
     is_called: bool,
     /// The desktop entries the user pinned, or nothing before the first change.
     own_pins: Option<Vec<String>>,
+    /// The desktop entries for a user who never changed the bar.
+    pub usual_pins: Vec<String>,
 }
 
 impl Dash {
@@ -285,6 +276,7 @@ impl Dash {
             shown: None,
             is_called: false,
             own_pins: None,
+            usual_pins: Vec::new(),
         }
     }
 
@@ -296,6 +288,7 @@ impl Dash {
     pub fn follow(&mut self, other: &Dash) {
         self.style = other.style;
         self.own_pins.clone_from(&other.own_pins);
+        self.usual_pins.clone_from(&other.usual_pins);
     }
 
     pub fn set_style(&mut self, style: DashStyle) {
@@ -308,13 +301,8 @@ impl Dash {
 
     /// Returns the installed applications that are always in the bar.
     pub fn pinned(&self, apps: &AppSystem) -> Vec<usize> {
-        match &self.own_pins {
-            Some(ids) => ids.iter().filter_map(|id| apps.position(id)).collect(),
-            None => FAVORITES
-                .iter()
-                .filter_map(|ids| ids.iter().find_map(|id| apps.position(id)))
-                .collect(),
-        }
+        let ids = self.own_pins.as_ref().unwrap_or(&self.usual_pins);
+        ids.iter().filter_map(|id| apps.position(id)).collect()
     }
 
     /// Draws every icon again after applications were installed or removed.

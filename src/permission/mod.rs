@@ -197,6 +197,7 @@ echo FAILURE"#;
             let end = Instant::now() + WAIT;
             let look = Look {
                 scheme: ColorScheme::Dark,
+                accent: rlibadwaita::Accent::default(),
                 scale: 1.0,
             };
             loop {

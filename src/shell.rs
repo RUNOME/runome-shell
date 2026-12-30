@@ -8,15 +8,17 @@ use std::{
 };
 
 use jiff::{ToSpan, ZonedDateTime, civil::Date};
-use rlibadwaita::{ColorScheme, animation::set_reduced_motion};
+use rlibadwaita::{Accent, ColorScheme, animation::set_reduced_motion};
 use rmutter::{
-    Actor, Compositor, Finger, Insets, KeyPress, Keysym, Logical, MediaKey, MenuPlace, MouseButton, Picture,
-    PicturePart, Preferences, Rectangle, ScreenMode, ScreenPreference, ScreenSide, ScreenTurn, Shell, ShellAction,
-    Texture, TitleBar, TypedText, WindowId,
+    Actor, Compositor, Finger, Insets, KeyPress, KeyRepeat, Keysym, LaunchKey, Logical, MediaKey, MenuPlace,
+    MouseButton, MousePreferences, Picture, PicturePart, Preferences, Rectangle, ScreenMode, ScreenPreference,
+    ScreenSide, ScreenTurn, Shell, ShellAction, Swipe, SwipeAxis, Texture, TitleBar, TouchpadPreferences, TypedText,
+    WindowId,
 };
 use rtk::{
     IconLoader, Point, Rect, Size,
     apps::{App, AppSystem, EntryFiles},
+    file_apps::FileApps,
 };
 use runome_settings_daemon::{
     AppFolder, Settings,
@@ -34,6 +36,7 @@ use crate::{
     devices::{Devices, players::PlayerCommand},
     dialog_parts::SHADE_OPACITY,
     end_dialog::{EndDialog, EndDialogPicture},
+    favorites,
     layout::{PANEL_HEIGHT, stage, to_rect},
     level_popup::{LevelContent, LevelPopup, PopupDetail},
     lock_screen::{LockScreen, Surroundings},
@@ -54,6 +57,7 @@ use crate::{
     session::{Ending, SessionLink},
     sharing::Sharing,
     status::Status,
+    swipe::{Moved, SwipeState},
     switcher::{Switcher, SwitcherItem},
     system_menu::{self, SystemContent, SystemMenu, power_items, slider_level},
     targets::{SettingsPage, SliderKind, Target, Targets},
@@ -75,6 +79,8 @@ const UNTIL_NEXT_SECOND: Duration = Duration::from_secs(1);
 const DRAG_DISTANCE: f32 = 10.0;
 /// How much one press of a key changes the volume or brightness.
 const LEVEL_STEP: f32 = 0.05;
+/// Keyboards have only a few steps of brightness.
+const KEYBOARD_LIGHT_STEP: f32 = 0.34;
 
 /// What this shell is in charge of.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,6 +118,8 @@ pub struct RunomeShell {
     pressed: Option<Target>,
     /// Where the left button went down on something that may be dragged.
     grabbed_at: Option<Point>,
+    /// The view that follows fingers now.
+    swipe: Option<SwipeState>,
     menu: Option<Menu>,
     /// Whether the system menu shows the ways to leave.
     is_power_open: bool,
@@ -150,6 +158,7 @@ pub struct RunomeShell {
     program: Vec<String>,
     clock_style: ClockStyle,
     has_hot_corner: bool,
+    has_battery_percentage: bool,
     /// Whether the pointer is in the corner that opened the overview.
     is_in_corner: bool,
     /// Any day of the month the calendar shows.
@@ -203,14 +212,42 @@ fn screen_preference(chosen: &ScreenSettings) -> ScreenPreference {
     }
 }
 
+/// Turns a speed of the settings into one from -1 to 1.
+fn speed_share(speed: i32) -> f64 {
+    f64::from(speed) / f64::from(MAX_POINTER_SPEED)
+}
+
+/// Returns the accent of the settings the way the widgets know it.
+pub fn accent_of(settings: &Settings) -> Accent {
+    let [red, green, blue] = settings.accent.channels();
+    Accent::Other(rtk::Color::from_rgb(u32::from_be_bytes([0, red, green, blue])))
+}
+
 /// Returns what the compositor needs to know of the settings.
 fn preferences(settings: &Settings) -> Preferences {
     let (layout, variant) = layout_parts(&settings.keyboard_layout).unwrap_or_default();
     Preferences {
         scale: settings.scale(),
-        pointer_speed: f64::from(settings.pointer_speed) / f64::from(MAX_POINTER_SPEED),
-        has_natural_scrolling: settings.has_natural_scrolling,
-        has_tap_to_click: settings.has_tap_to_click,
+        mouse: MousePreferences {
+            speed: speed_share(settings.pointer_speed),
+            has_acceleration: settings.has_mouse_acceleration,
+            has_natural_scrolling: settings.has_mouse_natural_scrolling,
+        },
+        touchpad: TouchpadPreferences {
+            is_on: settings.is_touchpad_on,
+            is_off_with_mouse: settings.is_touchpad_off_with_mouse,
+            is_off_while_typing: settings.is_touchpad_off_while_typing,
+            speed: speed_share(settings.touchpad_speed),
+            has_natural_scrolling: settings.has_natural_scrolling,
+            has_edge_scrolling: settings.has_edge_scrolling,
+            has_tap_to_click: settings.has_tap_to_click,
+            has_corner_click: settings.has_corner_click,
+        },
+        is_left_handed: settings.is_left_handed,
+        key_repeat: settings.has_key_repeat.then(|| KeyRepeat {
+            delay: Duration::from_millis(settings.key_repeat_delay_ms.into()),
+            interval: Duration::from_millis(settings.key_repeat_interval_ms.into()),
+        }),
         has_active_edges: settings.has_active_edges,
         keyboard_layout: (layout.to_owned(), variant.to_owned()),
         input_method: input_method_command(&settings.input_method),
@@ -244,6 +281,7 @@ impl RunomeShell {
             other_screens: Vec::new(),
             clock_style: ClockStyle::default(),
             has_hot_corner: false,
+            has_battery_percentage: false,
             is_in_corner: false,
             context_menu: None,
             run_dialog: None,
@@ -254,6 +292,7 @@ impl RunomeShell {
             hovered: None,
             pressed: None,
             grabbed_at: None,
+            swipe: None,
             menu: None,
             is_power_open: false,
             dialog: None,
@@ -354,6 +393,22 @@ impl RunomeShell {
         }
     }
 
+    fn change_keyboard_light(&mut self, change: f32) {
+        if let Some(devices) = &mut self.devices {
+            devices.keyboard_light.read();
+            if let Some(level) = devices.keyboard_light.level() {
+                devices.keyboard_light.set(level + change);
+            }
+        }
+    }
+
+    /// Switches the touchpad on or off, or to the other state when none is given.
+    fn switch_touchpad(&mut self, is_on: Option<bool>) {
+        if let Some(link) = &mut self.settings_link {
+            link.change(|settings| settings.is_touchpad_on = is_on.unwrap_or(!settings.is_touchpad_on));
+        }
+    }
+
     /// Returns what a popup shows after a key, or nothing when the computer lacks the device.
     fn level_after(&self, key: MediaKey) -> Option<LevelContent> {
         let devices = self.devices.as_ref()?;
@@ -375,6 +430,20 @@ impl RunomeShell {
             MediaKey::BrightnessUp | MediaKey::BrightnessDown => devices.brightness.level().map(|level| LevelContent {
                 symbol: "display-brightness-symbolic",
                 detail: PopupDetail::Level(level),
+            }),
+            MediaKey::KeyboardLightUp | MediaKey::KeyboardLightDown | MediaKey::KeyboardLight => {
+                devices.keyboard_light.level().map(|level| LevelContent {
+                    symbol: "keyboard-brightness-symbolic",
+                    detail: PopupDetail::Level(level),
+                })
+            }
+            MediaKey::Touchpad | MediaKey::TouchpadOn | MediaKey::TouchpadOff => Some(LevelContent {
+                symbol: if self.settings_link.as_ref()?.settings().is_touchpad_on {
+                    "input-touchpad-symbolic"
+                } else {
+                    "touchpad-disabled-symbolic"
+                },
+                detail: PopupDetail::Nothing,
             }),
             MediaKey::PlayPause | MediaKey::NextTrack | MediaKey::PreviousTrack | MediaKey::Stop => None,
         }
@@ -402,6 +471,17 @@ impl RunomeShell {
             }
             MediaKey::BrightnessUp => self.change_brightness(LEVEL_STEP),
             MediaKey::BrightnessDown => self.change_brightness(-LEVEL_STEP),
+            MediaKey::KeyboardLightUp => self.change_keyboard_light(KEYBOARD_LIGHT_STEP),
+            MediaKey::KeyboardLightDown => self.change_keyboard_light(-KEYBOARD_LIGHT_STEP),
+            MediaKey::KeyboardLight => {
+                if let Some(devices) = &mut self.devices {
+                    devices.keyboard_light.read();
+                    devices.keyboard_light.toggle();
+                }
+            }
+            MediaKey::Touchpad => self.switch_touchpad(None),
+            MediaKey::TouchpadOn => self.switch_touchpad(Some(true)),
+            MediaKey::TouchpadOff => self.switch_touchpad(Some(false)),
             MediaKey::PlayPause => self.send_to_player(PlayerCommand::PlayPause),
             MediaKey::NextTrack => self.send_to_player(PlayerCommand::Next),
             MediaKey::PreviousTrack => self.send_to_player(PlayerCommand::Previous),
@@ -485,6 +565,8 @@ impl RunomeShell {
         } else {
             ColorScheme::Light
         };
+        self.painter.look.accent = accent_of(settings);
+        self.has_battery_percentage = settings.has_battery_percentage;
         self.tray.is_do_not_disturb = settings.is_do_not_disturb;
         self.has_hot_corner = settings.has_hot_corner;
         self.clock_style = ClockStyle {
@@ -690,12 +772,16 @@ impl RunomeShell {
         Some(lock_after.saturating_sub(compositor.idle_time()))
     }
 
+    fn is_on_battery(&self) -> bool {
+        self.status.battery.is_some_and(|battery| battery.is_discharging)
+    }
+
     /// Returns the time until the computer sleeps by itself, or nothing when it does not.
     fn until_suspend(&self, compositor: &Compositor) -> Option<Duration> {
         let is_prevented = self.awake_wishes().prevents_sleep;
         let may_suspend = self.role.owns_screen && self.session.is_some() && !self.has_suspended && !is_prevented;
         let settings = self.settings_link.as_ref()?.settings();
-        let suspend_after = settings.suspend_after().filter(|_| may_suspend)?;
+        let suspend_after = settings.suspend_after(self.is_on_battery()).filter(|_| may_suspend)?;
         Some(suspend_after.saturating_sub(compositor.idle_time()))
     }
 
@@ -747,6 +833,11 @@ impl RunomeShell {
             width: self.screen.width,
             clock: clock_text(clock, self.clock_style),
             symbols: self.panel_symbols(),
+            charge: self
+                .status
+                .battery
+                .filter(|_| self.has_battery_percentage)
+                .map(|battery| format!("{}%", battery.percent)),
             workspace_count: compositor.workspaces().count(),
             active_workspace: compositor.workspaces().active(),
             hovered: self.hovered.filter(is_panel_target),
@@ -1039,6 +1130,68 @@ impl RunomeShell {
         let terminal = TERMINALS.iter().find_map(|id| self.apps.position(id));
         if let Some(app) = terminal {
             self.launch(compositor, app);
+        }
+    }
+
+    /// Returns the application a key of the keyboard opens.
+    fn app_for_key(&self, key: LaunchKey) -> Option<usize> {
+        const FILES: &[&str] = &["org.runome.Nautilus", "org.gnome.Nautilus"];
+        const CALCULATORS: &[&str] = &["org.gnome.Calculator", "org.kde.kcalc", "galculator"];
+        let installed = |ids: &[&str]| ids.iter().find_map(|id| self.apps.position(id));
+        let usual = |kind: &str| {
+            let apps = FileApps::load();
+            let app = apps.for_kind(kind).first().map(|app| app.id.clone())?;
+            self.apps.position(&app)
+        };
+        match key {
+            LaunchKey::Files => installed(FILES),
+            LaunchKey::Calculator => installed(CALCULATORS),
+            LaunchKey::Settings => installed(&[SETTINGS_APP]),
+            LaunchKey::Browser => usual("x-scheme-handler/https"),
+            LaunchKey::Mail => usual("x-scheme-handler/mailto"),
+            LaunchKey::Player => usual("audio/mpeg"),
+        }
+    }
+
+    /// Opens the application of a key, or goes to its window.
+    fn launch_for_key(&mut self, compositor: &mut Compositor, key: LaunchKey) {
+        match self.app_for_key(key) {
+            Some(app) => self.dash_app_clicked(compositor, app),
+            None => warn!(?key, "No installed application belongs to this key"),
+        }
+    }
+
+    /// Lets fingers take hold of the workspaces, the overview or the pages, unless something else is in the way.
+    fn take_hold(&mut self, compositor: &Compositor, axis: SwipeAxis) {
+        let is_covered = self.lock_screen.is_some()
+            || self.has_dialog()
+            || self.screenshots.is_asking()
+            || self.switcher.is_open()
+            || self.overview.grid.is_renaming();
+        if is_covered {
+            return;
+        }
+        self.menu = None;
+        self.context_menu = None;
+        let count = compositor.workspaces().count();
+        let swipe = self.overview.take_hold(axis, count, self.screen, &self.apps);
+        self.swipe = Some(swipe);
+    }
+
+    /// Goes to the stop where the fingers left the view.
+    fn finish_swipe(&mut self, compositor: &mut Compositor, speed: Option<f32>) {
+        let Some(swipe) = self.swipe.take() else {
+            return;
+        };
+        let stop = swipe.stop(speed);
+        match swipe.moved {
+            Moved::Overview => self.overview.show(stop),
+            Moved::Pages => self.overview.grid.show_page(stop as usize),
+            Moved::Workspaces => {
+                compositor.activate_workspace(stop as usize);
+                let number = compositor.workspaces().active();
+                self.overview.settle_at_workspace(stop, number);
+            }
         }
     }
 
@@ -1670,6 +1823,7 @@ impl RunomeShell {
 
 impl Shell for RunomeShell {
     fn started(&mut self, compositor: &mut Compositor) {
+        self.dash.usual_pins = favorites::find(&self.apps);
         if self.unlocker.is_none() {
             warn!("The screen cannot lock because runome-unlock is not installed");
         }
@@ -2056,6 +2210,34 @@ impl Shell for RunomeShell {
         screen_keyboard::send(compositor, strokes);
     }
 
+    fn swipes_with_one_finger(&self, position: Point) -> bool {
+        let is_free = self.menu.is_none() && self.context_menu.is_none() && !self.has_dialog();
+        let is_overview = self.overview.is_open() && !self.overview.is_searching();
+        is_free && is_overview && !self.overview.grid.is_folder_open() && !self.keyboard.covers(position)
+    }
+
+    fn swiped(&mut self, compositor: &mut Compositor, swipe: Swipe) {
+        match swipe {
+            Swipe::Moved { axis, steps } => {
+                if self.swipe.is_none_or(|swipe| swipe.axis != axis) {
+                    self.take_hold(compositor, axis);
+                }
+                if let Some(swipe) = &mut self.swipe {
+                    self.overview.follow_fingers(swipe, steps);
+                }
+            }
+            Swipe::Ended { speed, .. } => self.finish_swipe(compositor, Some(speed)),
+            Swipe::Cancelled { .. } => self.finish_swipe(compositor, None),
+        }
+    }
+
+    fn press_taken_back(&mut self) {
+        self.pressed = None;
+        self.grabbed_at = None;
+        self.hovered = None;
+        self.overview.grid.dragged = None;
+    }
+
     fn scrolled(&mut self, compositor: &mut Compositor, position: Point, notches: f64) -> bool {
         let target = self.target_at(position);
         if matches!(target, Some(Target::SystemMenu | Target::Slider(SliderKind::Volume))) {
@@ -2175,6 +2357,13 @@ impl Shell for RunomeShell {
                 }
             }
             ShellAction::OpenTerminal => self.open_terminal(compositor),
+            ShellAction::Launch(key) => self.launch_for_key(compositor, key),
+            ShellAction::ShowKeyboard => {
+                if !self.keyboard.is_open() {
+                    let strokes = self.keyboard.toggle();
+                    screen_keyboard::send(compositor, strokes);
+                }
+            }
             ShellAction::ToggleAppGrid => self.toggle_overview(stage::APPS),
             ShellAction::SwitchWindows { is_backward } if self.switcher.is_open() => self.switcher.step(is_backward),
             ShellAction::SwitchWindows { is_backward } => {

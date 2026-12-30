@@ -35,6 +35,7 @@ impl<K: PartialEq> Cached<K> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub scheme: ColorScheme,
+    pub accent: Accent,
     pub scale: f32,
 }
 
@@ -51,18 +52,19 @@ impl Painter {
             icons: IconLoader::new(),
             look: Look {
                 scheme: ColorScheme::Dark,
+                accent: Accent::default(),
                 scale: 1.0,
             },
         }
     }
 
     pub fn palette(&self) -> Palette {
-        Palette::new(self.look.scheme, Accent::default())
+        Palette::new(self.look.scheme, self.look.accent)
     }
 
     /// Returns the colors of the panel and the overview, which are always dark.
     pub fn dark_palette(&self) -> Palette {
-        Palette::new(ColorScheme::Dark, Accent::default())
+        Palette::new(ColorScheme::Dark, self.look.accent)
     }
 
     pub fn canvas(&self, size: Size) -> Canvas {

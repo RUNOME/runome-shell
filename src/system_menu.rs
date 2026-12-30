@@ -459,6 +459,7 @@ mod tests {
         let content = SystemContent {
             look: Look {
                 scheme: ColorScheme::Dark,
+                accent: rlibadwaita::Accent::default(),
                 scale: 1.0,
             },
             battery: None,
