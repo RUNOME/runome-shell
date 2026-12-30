@@ -5,7 +5,8 @@ pub mod players;
 
 use rmutter::Waker;
 use runome_settings_daemon::client::{
-    ServiceLink, awake::Awake, bluetooth::Bluetooth, network::WirelessNetwork, power_mode::PowerModes, sound::Sound,
+    ServiceLink, awake::Awake, bluetooth::Bluetooth, network::WirelessNetwork, orientation::Orientation,
+    power_mode::PowerModes, sound::Sound,
 };
 
 use brightness::{Brightness, Light};
@@ -21,6 +22,7 @@ pub struct Devices {
     pub bluetooth: ServiceLink<Bluetooth>,
     pub power_mode: ServiceLink<PowerModes>,
     pub awake: ServiceLink<Awake>,
+    pub orientation: ServiceLink<Orientation>,
 }
 
 impl Devices {
@@ -38,6 +40,7 @@ impl Devices {
             bluetooth: ServiceLink::start(wake())?,
             power_mode: ServiceLink::start(wake())?,
             awake: ServiceLink::start(wake())?,
+            orientation: ServiceLink::start(wake())?,
         })
     }
 
@@ -48,5 +51,6 @@ impl Devices {
         self.bluetooth.refresh();
         self.power_mode.refresh();
         self.awake.refresh();
+        self.orientation.refresh();
     }
 }

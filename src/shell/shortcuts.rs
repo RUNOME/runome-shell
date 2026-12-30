@@ -6,9 +6,10 @@ use std::{
 };
 
 use rmutter::{Compositor, KeyPress, Keysym, is_built_in};
+use rtk::apps::{is_in_path, split_command};
 use runome_settings_daemon::{
     layouts,
-    screens::{Turn, change_screen},
+    screens::{Turn, change_screen, screen_named},
 };
 use tracing::warn;
 
@@ -33,6 +34,31 @@ const AWAKE_TIME: Duration = Duration::from_secs(5);
 const NO_SCREEN_READER: LevelContent = LevelContent {
     symbol: "dialog-information-symbolic",
     detail: PopupDetail::Text("Install Orca to have the screen read aloud"),
+};
+
+const NO_PROGRAM: LevelContent = LevelContent {
+    symbol: "dialog-warning-symbolic",
+    detail: PopupDetail::Text("The program of this shortcut is not installed"),
+};
+
+const TILING: LevelContent = LevelContent {
+    symbol: "view-dual-symbolic",
+    detail: PopupDetail::Text("Windows stand side by side"),
+};
+
+const NO_TILING: LevelContent = LevelContent {
+    symbol: "focus-windows-symbolic",
+    detail: PopupDetail::Text("Windows keep their own places"),
+};
+
+const ROTATION_LOCKED: LevelContent = LevelContent {
+    symbol: "rotation-locked-symbolic",
+    detail: PopupDetail::Text("The screen stays as it is"),
+};
+
+const ROTATION_ALLOWED: LevelContent = LevelContent {
+    symbol: "rotation-allowed-symbolic",
+    detail: PopupDetail::Text("The screen turns with the computer"),
 };
 
 /// A part of the desktop that takes the keyboard.
@@ -186,6 +212,77 @@ impl RunomeShell {
                 self.level_popup.show(NO_SCREEN_READER, Instant::now());
             }
         }
+    }
+
+    /// Runs a command the user gave keys to.
+    pub(super) fn run_own_command(&mut self, compositor: &mut Compositor, place: usize) {
+        let link = self.settings_link.as_ref();
+        let Some(own) = link.and_then(|link| link.settings().own_shortcuts.get(place)) else {
+            return;
+        };
+        let words = split_command(&own.command);
+        if words.first().is_some_and(|program| is_in_path(program)) {
+            compositor.launch(&words);
+        } else {
+            warn!(command = own.command, "The program of a shortcut is missing");
+            self.level_popup.show(NO_PROGRAM, Instant::now());
+        }
+    }
+
+    /// Lets windows stand side by side on their own, or stops that.
+    pub(super) fn toggle_tiling(&mut self, is_announced: bool) {
+        let Some(link) = &mut self.settings_link else {
+            return;
+        };
+        link.change(|settings| settings.tiles_windows = !settings.tiles_windows);
+        let content = if link.settings().tiles_windows {
+            TILING
+        } else {
+            NO_TILING
+        };
+        if is_announced {
+            self.level_popup.show(content, Instant::now());
+        }
+    }
+
+    fn has_rotation_sensor(&self) -> bool {
+        let devices = self.devices.as_ref();
+        devices.is_some_and(|devices| devices.orientation.state().has_sensor)
+    }
+
+    /// Lets the screen turn with the computer, or keeps it as it is now.
+    pub(super) fn toggle_rotation_lock(&mut self) {
+        if !self.has_rotation_sensor() {
+            return;
+        }
+        let Some(link) = &mut self.settings_link else {
+            return;
+        };
+        link.change(|settings| settings.is_rotation_locked = !settings.is_rotation_locked);
+        let is_locked = link.settings().is_rotation_locked;
+        let content = if is_locked { ROTATION_LOCKED } else { ROTATION_ALLOWED };
+        self.level_popup.show(content, Instant::now());
+    }
+
+    /// Turns the picture of a tablet the way it is held, unless the user locked it.
+    pub(super) fn follow_orientation(&mut self, compositor: &Compositor) {
+        let state = self.devices.as_ref().map(|devices| devices.orientation.state());
+        let Some(turn) = state.and_then(|state| state.turn) else {
+            return;
+        };
+        let Some(link) = &mut self.settings_link else {
+            return;
+        };
+        let connected = compositor.connected_screens();
+        let Some(name) = connected.iter().find(|name| is_built_in(name)) else {
+            return;
+        };
+        let turn = if compositor.may_be_tablet() { turn } else { Turn::None };
+        let settings = link.settings();
+        if settings.is_rotation_locked || screen_named(&settings.screens, name).turn == turn {
+            return;
+        }
+        link.change(|settings| change_screen(&mut settings.screens, name, |screen| screen.turn = turn));
     }
 
     /// Turns the screen of a laptop by a quarter to the right.

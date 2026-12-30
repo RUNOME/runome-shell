@@ -2,6 +2,7 @@
 
 mod app_grid;
 mod background;
+mod bindings;
 mod context_menu;
 mod dash;
 mod devices;

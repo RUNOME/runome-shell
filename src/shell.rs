@@ -34,6 +34,7 @@ use self::shortcuts::{ShortcutState, layout_letters};
 use crate::{
     app_grid::{self, DraggedApp, GridItem},
     background::Background,
+    bindings::bindings,
     context_menu::{Anchor, ContextMenu, MenuCommand},
     dash::{Dash, DashContext, DashStyle, Edge, Presence},
     devices::{Devices, players::PlayerCommand},
@@ -62,7 +63,7 @@ use crate::{
     status::Status,
     swipe::{Moved, SwipeState},
     switcher::{Choice, ItemPicture, Switcher, SwitcherItem},
-    system_menu::{self, SystemContent, SystemMenu, power_items, slider_level},
+    system_menu::{self, Switches, SystemContent, SystemMenu, power_items, slider_level},
     targets::{SettingsPage, SliderKind, Target, Targets},
     title_bars::TitleBars,
     unlock::Unlocker,
@@ -255,10 +256,12 @@ fn preferences(settings: &Settings) -> Preferences {
             interval: Duration::from_millis(settings.key_repeat_interval_ms.into()),
         }),
         has_active_edges: settings.has_active_edges,
+        tiles_windows: settings.tiles_windows,
         keyboard_layout: (layout.to_owned(), variant.to_owned()),
         input_method: input_method_command(&settings.input_method),
         screens: settings.screens.iter().map(screen_preference).collect(),
         is_mirroring: settings.is_mirroring,
+        bindings: bindings(settings),
     }
 }
 
@@ -363,12 +366,17 @@ impl RunomeShell {
             can_lock: self.unlocker.is_some(),
             has_settings,
             sliders: self.devices.as_ref().map(system_menu::sliders).unwrap_or_default(),
-            tiles: system_menu::tiles(
-                self.devices.as_ref(),
-                self.painter.look.scheme,
-                self.has_night_light(),
-                has_settings,
-            ),
+            tiles: system_menu::tiles(self.devices.as_ref(), self.switches(), has_settings),
+        }
+    }
+
+    fn switches(&self) -> Switches {
+        let settings = self.settings_link.as_ref().map(|link| link.settings());
+        Switches {
+            scheme: self.painter.look.scheme,
+            has_night_light: settings.is_some_and(|settings| settings.has_night_light),
+            is_rotation_locked: settings.is_some_and(|settings| settings.is_rotation_locked),
+            tiles_windows: settings.is_some_and(|settings| settings.tiles_windows),
         }
     }
 
@@ -639,12 +647,6 @@ impl RunomeShell {
         self.overview.dash = dash;
         self.overview.grid.set_folders(settings.app_folders.clone());
         compositor.set_preferences(preferences(settings));
-    }
-
-    fn has_night_light(&self) -> bool {
-        self.settings_link
-            .as_ref()
-            .is_some_and(|link| link.settings().has_night_light)
     }
 
     /// Gives the screens warm colors in the evening and takes them away in the morning.
@@ -1465,6 +1467,8 @@ impl RunomeShell {
             Target::PreviousMonth => self.month = self.month.first_of_month().saturating_sub(1.month()),
             Target::NextMonth => self.month = self.month.first_of_month().saturating_add(1.month()),
             Target::DarkStyle => self.toggle_scheme(),
+            Target::RotationLock => self.toggle_rotation_lock(),
+            Target::Tiling => self.toggle_tiling(false),
             Target::NightLight => {
                 if let Some(link) = &mut self.settings_link {
                     link.change(|settings| settings.has_night_light = !settings.has_night_light);
@@ -1948,6 +1952,7 @@ impl Shell for RunomeShell {
         let screens: Vec<Rect> = compositor.screens_for_shell().into_iter().map(to_rect).collect();
         self.other_screens.retain(|known| screens.contains(&known.area));
         self.refresh_status(now);
+        self.follow_orientation(compositor);
         if self.awake_wishes().keeps_screen_on {
             compositor.note_use();
         }
@@ -2431,6 +2436,9 @@ impl Shell for RunomeShell {
             ShellAction::OpenPinnedAgain(place) => self.open_pinned_again(compositor, place),
             ShellAction::ShowHelp => self.show_help(compositor),
             ShellAction::ToggleScreenReader => self.toggle_screen_reader(compositor),
+            ShellAction::ToggleRotationLock => self.toggle_rotation_lock(),
+            ShellAction::ToggleTiling => self.toggle_tiling(true),
+            ShellAction::RunOwnCommand(place) => self.run_own_command(compositor, place),
             ShellAction::TurnScreen => self.turn_screen(compositor),
             ShellAction::PowerButton => self.power_button_pressed(),
             ShellAction::SwitchScreens { is_backward, is_held } => {

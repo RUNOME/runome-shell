@@ -152,13 +152,37 @@ fn power_mode_tile(devices: &Devices) -> Option<Tile> {
     })
 }
 
+fn rotation_tile(is_locked: bool) -> Tile {
+    Tile {
+        target: Target::RotationLock,
+        symbol: TileSymbol::Named(if is_locked {
+            "rotation-locked-symbolic"
+        } else {
+            "rotation-allowed-symbolic"
+        }),
+        name: "Auto Rotate".to_owned(),
+        detail: None,
+        is_on: !is_locked,
+        page: None,
+    }
+}
+
+/// What the user can switch in the menu besides devices.
+#[derive(Clone, Copy, Debug)]
+pub struct Switches {
+    pub scheme: ColorScheme,
+    pub has_night_light: bool,
+    pub is_rotation_locked: bool,
+    pub tiles_windows: bool,
+}
+
 /// Lists the tiles for what this computer has, with arrows only when there is a settings program.
-pub fn tiles(devices: Option<&Devices>, scheme: ColorScheme, has_night_light: bool, has_settings: bool) -> Vec<Tile> {
+pub fn tiles(devices: Option<&Devices>, switches: Switches, has_settings: bool) -> Vec<Tile> {
     let night_light = Tile {
         name: "Night Light".to_owned(),
         detail: None,
         symbol: TileSymbol::Named("night-light-symbolic"),
-        is_on: has_night_light,
+        is_on: switches.has_night_light,
         target: Target::NightLight,
         page: Some(SettingsPage::Displays),
     };
@@ -167,20 +191,30 @@ pub fn tiles(devices: Option<&Devices>, scheme: ColorScheme, has_night_light: bo
         symbol: TileSymbol::HalfCircle,
         name: "Dark Style".to_owned(),
         detail: None,
-        is_on: scheme == ColorScheme::Dark,
+        is_on: switches.scheme == ColorScheme::Dark,
+        page: None,
+    };
+    let tiling = Tile {
+        target: Target::Tiling,
+        symbol: TileSymbol::Named("view-dual-symbolic"),
+        name: "Side by Side".to_owned(),
+        detail: None,
+        is_on: switches.tiles_windows,
         page: None,
     };
     let of_devices = devices
         .into_iter()
         .flat_map(|devices| {
+            let has_sensor = devices.orientation.state().has_sensor;
             [
                 wireless_tile(devices),
                 bluetooth_tile(devices),
                 power_mode_tile(devices),
+                has_sensor.then(|| rotation_tile(switches.is_rotation_locked)),
             ]
         })
         .flatten();
-    let mut tiles: Vec<_> = of_devices.chain([night_light, dark_style]).collect();
+    let mut tiles: Vec<_> = of_devices.chain([night_light, dark_style, tiling]).collect();
     if !has_settings {
         tiles.iter_mut().for_each(|tile| tile.page = None);
     }
@@ -480,7 +514,16 @@ mod tests {
             can_lock: false,
             has_settings: false,
             sliders: Vec::new(),
-            tiles: tiles(None, ColorScheme::Dark, false, false),
+            tiles: tiles(
+                None,
+                Switches {
+                    scheme: ColorScheme::Dark,
+                    has_night_light: false,
+                    is_rotation_locked: false,
+                    tiles_windows: false,
+                },
+                false,
+            ),
         };
         let places = system_layout(&content);
         assert_eq!(places.tiles.len(), 2);

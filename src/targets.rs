@@ -48,6 +48,8 @@ pub enum Target {
     PreviousMonth,
     NextMonth,
     DarkStyle,
+    RotationLock,
+    Tiling,
     NightLight,
     MuteSpeaker,
     Slider(SliderKind),
@@ -135,6 +137,8 @@ impl Target {
                 | Target::PreviousMonth
                 | Target::NextMonth
                 | Target::DarkStyle
+                | Target::RotationLock
+                | Target::Tiling
                 | Target::NightLight
                 | Target::MuteSpeaker
                 | Target::Slider(_)
