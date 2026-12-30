@@ -72,8 +72,23 @@ pub struct Panel {
     picture: Cached<PanelContent>,
 }
 
-pub fn clock_text(now: &ZonedDateTime) -> String {
-    now.strftime("%b %-d  %-I:%M %p").to_string()
+/// How the user wants to read the time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClockStyle {
+    pub is_24h: bool,
+    pub has_weekday: bool,
+    pub has_seconds: bool,
+}
+
+pub fn clock_text(now: &ZonedDateTime, style: ClockStyle) -> String {
+    let date = if style.has_weekday { "%a %b %-d" } else { "%b %-d" };
+    let time = match (style.is_24h, style.has_seconds) {
+        (true, true) => "%H:%M:%S",
+        (true, false) => "%H:%M",
+        (false, true) => "%-I:%M:%S %p",
+        (false, false) => "%-I:%M %p",
+    };
+    format!("{}  {}", now.strftime(date), now.strftime(time))
 }
 
 fn layout(content: &PanelContent, painter: &mut Painter) -> PanelLayout {
@@ -249,6 +264,12 @@ mod tests {
             .at(14, 5, 0, 0)
             .in_tz("UTC")
             .expect("the time exists");
-        assert_eq!(clock_text(&time), "Mar 7  2:05 PM");
+        assert_eq!(clock_text(&time, ClockStyle::default()), "Mar 7  2:05 PM");
+        let full = ClockStyle {
+            is_24h: true,
+            has_weekday: true,
+            has_seconds: true,
+        };
+        assert!(clock_text(&time, full).ends_with("Mar 7  14:05:00"));
     }
 }

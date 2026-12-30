@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     painter::{Cached, Look, Painter, TEXT_SIZE},
-    panel::clock_text,
+    panel::{ClockStyle, clock_text},
     prompt::{PROMPT_SIZE, Prompt, draw_avatar, draw_prompt},
     scene::Scene,
     targets::Target,
@@ -104,13 +104,16 @@ impl Pictures {
         scene: &mut Scene,
     ) {
         let screen = around.screen;
-        let time = self.clock.get((painter.look, clock_text(around.clock)), |(_, time)| {
-            let mut canvas = painter.canvas(CLOCK_SIZE);
-            let ink = painter.dark_palette().text;
-            let style = TextStyle::new(TEXT_SIZE, ink).weight(Weight::Bold).align(Align::Center);
-            painter.text.draw(&mut canvas, time, Rect::from_size(CLOCK_SIZE), style);
-            Texture::new(&canvas)
-        });
+        let time = self.clock.get(
+            (painter.look, clock_text(around.clock, ClockStyle::default())),
+            |(_, time)| {
+                let mut canvas = painter.canvas(CLOCK_SIZE);
+                let ink = painter.dark_palette().text;
+                let style = TextStyle::new(TEXT_SIZE, ink).weight(Weight::Bold).align(Align::Center);
+                painter.text.draw(&mut canvas, time, Rect::from_size(CLOCK_SIZE), style);
+                Texture::new(&canvas)
+            },
+        );
         let clock_x = ((screen.width - CLOCK_SIZE.width) / 2.0).round();
         let clock = Rect::new(clock_x, EDGE_GAP, CLOCK_SIZE.width, CLOCK_SIZE.height);
         scene.picture(&time, clock, 1.0);

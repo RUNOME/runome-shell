@@ -46,6 +46,7 @@ pub struct Surroundings<'a> {
     /// The part of the screen that nothing covers.
     pub room: Size,
     pub now: &'a ZonedDateTime,
+    pub is_24h: bool,
     pub is_caps_lock_on: bool,
     pub wallpaper: &'a Texture,
     pub shade: &'a Texture,
@@ -126,7 +127,10 @@ impl LockScreen {
         let room = around.room;
         let middle = |y: f32| Point::new((room.width / 2.0).round(), y.round());
         if self.stage == Stage::Clock {
-            let time = around.now.strftime("%-I:%M").to_string();
+            let time = around
+                .now
+                .strftime(if around.is_24h { "%H:%M" } else { "%-I:%M" })
+                .to_string();
             let date = around.now.strftime("%A, %B %-d").to_string();
             let texture = self.clock.get((painter.look, time, date), |(_, time, date)| {
                 draw_clock(time, date, painter)

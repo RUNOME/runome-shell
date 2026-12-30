@@ -46,6 +46,7 @@ pub enum Target {
     PreviousMonth,
     NextMonth,
     DarkStyle,
+    NightLight,
     MuteSpeaker,
     Slider(SliderKind),
     Wireless,
@@ -106,6 +107,7 @@ impl Target {
                 | Target::PreviousMonth
                 | Target::NextMonth
                 | Target::DarkStyle
+                | Target::NightLight
                 | Target::MuteSpeaker
                 | Target::Slider(_)
                 | Target::Wireless

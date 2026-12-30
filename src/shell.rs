@@ -7,7 +7,7 @@ use std::{
 };
 
 use jiff::{ToSpan, ZonedDateTime, civil::Date};
-use rlibadwaita::ColorScheme;
+use rlibadwaita::{ColorScheme, animation::set_reduced_motion};
 use rmutter::{
     Actor, Compositor, Finger, Insets, KeyPress, Keysym, Logical, MediaKey, MenuPlace, MouseButton, Picture,
     PicturePart, Preferences, Rectangle, ScreenMode, ScreenPreference, ScreenSide, ScreenTurn, Shell, ShellAction,
@@ -39,7 +39,7 @@ use crate::{
     notifications::{self, Cards, CloseReason, DEFAULT_ACTION, ListView, NotificationEvent, NotificationServer, Tray},
     overview::{Overview, OverviewContext, SETTINGS_APP},
     painter::{Cached, Look, Painter},
-    panel::{Notice, Panel, PanelContent, clock_text},
+    panel::{ClockStyle, Notice, Panel, PanelContent, clock_text},
     permission::Permissions,
     run_dialog::RunDialog,
     scene::Scene,
@@ -63,6 +63,8 @@ const SHORTCUTS_GIVEN: LevelContent = LevelContent {
 };
 /// How often the battery and network are read.
 const STATUS_INTERVAL: Duration = Duration::from_secs(10);
+/// How long the shown second is right at most.
+const UNTIL_NEXT_SECOND: Duration = Duration::from_secs(1);
 /// How much one press of a key changes the volume or brightness.
 const LEVEL_STEP: f32 = 0.05;
 
@@ -132,6 +134,10 @@ pub struct RunomeShell {
     list_view: ListView,
     /// A program to start with the desktop.
     program: Vec<String>,
+    clock_style: ClockStyle,
+    has_hot_corner: bool,
+    /// Whether the pointer is in the corner that opened the overview.
+    is_in_corner: bool,
     /// Any day of the month the calendar shows.
     month: Date,
     status: Status,
@@ -190,6 +196,7 @@ fn preferences(settings: &Settings) -> Preferences {
         pointer_speed: f64::from(settings.pointer_speed) / f64::from(MAX_POINTER_SPEED),
         has_natural_scrolling: settings.has_natural_scrolling,
         has_tap_to_click: settings.has_tap_to_click,
+        has_active_edges: settings.has_active_edges,
         keyboard_layout: (layout.to_owned(), variant.to_owned()),
         input_method: input_method_command(&settings.input_method),
         screens: settings.screens.iter().map(screen_preference).collect(),
@@ -212,6 +219,9 @@ impl RunomeShell {
             level_popup: LevelPopup::new(),
             overview: Overview::new(),
             dash: Dash::new(),
+            clock_style: ClockStyle::default(),
+            has_hot_corner: false,
+            is_in_corner: false,
             context_menu: None,
             run_dialog: None,
             switcher: Switcher::default(),
@@ -280,7 +290,12 @@ impl RunomeShell {
             can_lock: self.unlocker.is_some(),
             has_settings,
             sliders: self.devices.as_ref().map(system_menu::sliders).unwrap_or_default(),
-            tiles: system_menu::tiles(self.devices.as_ref(), self.painter.look.scheme, has_settings),
+            tiles: system_menu::tiles(
+                self.devices.as_ref(),
+                self.painter.look.scheme,
+                self.has_night_light(),
+                has_settings,
+            ),
         }
     }
 
@@ -444,6 +459,13 @@ impl RunomeShell {
             ColorScheme::Light
         };
         self.tray.is_do_not_disturb = settings.is_do_not_disturb;
+        self.has_hot_corner = settings.has_hot_corner;
+        self.clock_style = ClockStyle {
+            is_24h: settings.is_clock_24h,
+            has_weekday: settings.has_clock_weekday,
+            has_seconds: settings.has_clock_seconds,
+        };
+        set_reduced_motion(settings.has_reduced_motion);
         if !self.has_own_wallpaper {
             self.background.set_file(settings.wallpaper_file());
         }
@@ -453,6 +475,30 @@ impl RunomeShell {
             .set_pins(settings.has_own_pins.then(|| settings.pinned_apps.clone()));
         self.overview.dash = dash;
         compositor.set_preferences(preferences(settings));
+    }
+
+    fn has_night_light(&self) -> bool {
+        self.settings_link
+            .as_ref()
+            .is_some_and(|link| link.settings().has_night_light)
+    }
+
+    /// Gives the screens warm colors in the evening and takes them away in the morning.
+    fn follow_night(&self, compositor: &mut Compositor, clock: &ZonedDateTime) {
+        let hour = u8::try_from(clock.hour()).unwrap_or_default();
+        let link = self.settings_link.as_ref();
+        compositor.set_warmth(link.and_then(|link| link.settings().warmth_at(hour)));
+    }
+
+    /// Opens the overview when the pointer arrives in the top left corner.
+    fn follow_corner(&mut self, compositor: &Compositor, position: Point) {
+        const CORNER_SIZE: f32 = 2.0;
+        let was_in_corner = self.is_in_corner;
+        self.is_in_corner = Rect::new(0.0, 0.0, CORNER_SIZE, CORNER_SIZE).contains(position);
+        let may_open = self.has_hot_corner && self.pressed.is_none() && !compositor.has_fullscreen_window();
+        if self.is_in_corner && !was_in_corner && may_open && !self.has_dialog() {
+            self.toggle_overview(stage::WINDOWS);
+        }
     }
 
     /// Returns whether a position is on a screen without the panel.
@@ -567,7 +613,7 @@ impl RunomeShell {
         let content = PanelContent {
             look: self.painter.look,
             width: self.screen.width,
-            clock: clock_text(clock),
+            clock: clock_text(clock, self.clock_style),
             symbols: self.panel_symbols(),
             workspace_count: compositor.workspaces().count(),
             active_workspace: compositor.workspaces().active(),
@@ -951,6 +997,11 @@ impl RunomeShell {
             Target::PreviousMonth => self.month = self.month.first_of_month().saturating_sub(1.month()),
             Target::NextMonth => self.month = self.month.first_of_month().saturating_add(1.month()),
             Target::DarkStyle => self.toggle_scheme(),
+            Target::NightLight => {
+                if let Some(link) = &mut self.settings_link {
+                    link.change(|settings| settings.has_night_light = !settings.has_night_light);
+                }
+            }
             Target::MuteSpeaker | Target::Wireless | Target::Bluetooth | Target::PowerMode => {
                 self.toggle_device(target)
             }
@@ -1112,6 +1163,7 @@ impl RunomeShell {
                 screen,
                 room: self.keyboard.room(),
                 now: clock,
+                is_24h: self.clock_style.is_24h,
                 is_caps_lock_on: compositor.is_caps_lock_on(),
                 wallpaper: &wallpaper,
                 shade: &shade,
@@ -1127,11 +1179,16 @@ impl RunomeShell {
         let until_banner_ends = self.tray.until_change(self.painted_at);
         let until_popup_ends = self.level_popup.until_change(self.painted_at);
         let until_idle = [self.until_lock(compositor), self.until_suspend(compositor)];
+        let until_clock_changes = if self.clock_style.has_seconds {
+            UNTIL_NEXT_SECOND
+        } else {
+            until_next_minute(clock)
+        };
         until_idle
             .into_iter()
             .chain([until_banner_ends, until_popup_ends])
             .flatten()
-            .fold(until_next_minute(clock), Duration::min)
+            .fold(until_clock_changes, Duration::min)
     }
 
     fn ask_to_leave(&mut self, ending: Ending) {
@@ -1377,6 +1434,7 @@ impl Shell for RunomeShell {
         self.screen = screen;
         self.painter.look.scale = scale;
         self.follow_settings(compositor);
+        self.follow_night(compositor, &clock);
         self.follow_apps();
         self.refresh_status(now);
         if self.awake_wishes().keeps_screen_on {
@@ -1521,6 +1579,7 @@ impl Shell for RunomeShell {
             self.drag_slider(slider, position);
             return true;
         }
+        self.follow_corner(compositor, position);
         self.hovered = self.targets.at(position);
         let is_calling_dash = !compositor.has_fullscreen_window() && self.dash.pointer_moved(position, self.screen);
         self.hovered.is_some() || is_calling_dash || self.has_keyboard()

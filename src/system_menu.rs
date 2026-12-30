@@ -153,7 +153,15 @@ fn power_mode_tile(devices: &Devices) -> Option<Tile> {
 }
 
 /// Lists the tiles for what this computer has, with arrows only when there is a settings program.
-pub fn tiles(devices: Option<&Devices>, scheme: ColorScheme, has_settings: bool) -> Vec<Tile> {
+pub fn tiles(devices: Option<&Devices>, scheme: ColorScheme, has_night_light: bool, has_settings: bool) -> Vec<Tile> {
+    let night_light = Tile {
+        name: "Night Light".to_owned(),
+        detail: None,
+        symbol: TileSymbol::Named("night-light-symbolic"),
+        is_on: has_night_light,
+        target: Target::NightLight,
+        page: Some(SettingsPage::Displays),
+    };
     let dark_style = Tile {
         target: Target::DarkStyle,
         symbol: TileSymbol::HalfCircle,
@@ -172,7 +180,7 @@ pub fn tiles(devices: Option<&Devices>, scheme: ColorScheme, has_settings: bool)
             ]
         })
         .flatten();
-    let mut tiles: Vec<_> = of_devices.chain([dark_style]).collect();
+    let mut tiles: Vec<_> = of_devices.chain([night_light, dark_style]).collect();
     if !has_settings {
         tiles.iter_mut().for_each(|tile| tile.page = None);
     }
@@ -459,10 +467,10 @@ mod tests {
             can_lock: false,
             has_settings: false,
             sliders: Vec::new(),
-            tiles: tiles(None, ColorScheme::Dark, false),
+            tiles: tiles(None, ColorScheme::Dark, false, false),
         };
         let places = system_layout(&content);
-        assert_eq!(places.tiles.len(), 1);
+        assert_eq!(places.tiles.len(), 2);
         assert!(places.tiles[0].bottom() < places.size.height);
     }
 }
