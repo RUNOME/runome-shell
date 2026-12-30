@@ -465,7 +465,7 @@ impl RunomeShell {
             return;
         }
         match part {
-            PicturePart::Chosen => self.screenshots.ask(),
+            PicturePart::Chosen => self.screenshots.ask(compositor, self.pointer),
             PicturePart::Screen => self.screenshots.take_for_user(compositor, None, self.pointer),
             PicturePart::ActiveWindow => {
                 let window = compositor.focused_window().and_then(|id| compositor.window(id));

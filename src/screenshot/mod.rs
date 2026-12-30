@@ -6,20 +6,19 @@ mod saver;
 use std::io;
 
 use futures::channel::oneshot;
-use rmutter::{Compositor, KeyPress, Keysym, MouseButton, Picture, Texture};
+use rmutter::{Compositor, KeyPress, Keysym, MouseButton, Picture, Rectangle, Texture};
 use rtk::{Point, Rect, Size};
 
 pub use self::saver::{ColorParts, Saved, notification};
 use self::{
-    chooser::{Chooser, ChooserPicture},
+    chooser::{Chooser, ChooserPicture, Pressed},
     saver::{Saver, color_at},
 };
-use crate::{painter::Painter, scene::Scene};
+use crate::{layout::to_rect, painter::Painter, scene::Scene, targets::Target};
 
 /// Where the main screen starts.
 const MAIN_SCREEN: Point = Point::new(0.0, 0.0);
-const HINT: &str = "Drag to choose an area, then press Enter. Esc cancels.";
-const PROGRAM_HINT: &str = "A program asks for a picture. Drag to choose an area, then press Enter. Esc cancels.";
+const PROGRAM_HINT: &str = "A program asks for a picture";
 const COLOR_HINT: &str = "A program asks for a color. Click on it. Esc cancels.";
 
 /// What a program waits for.
@@ -54,14 +53,16 @@ struct Question {
     chooser: Chooser,
     /// The program that asks, or nothing when the user pressed a key.
     request: Option<PictureRequest>,
+    /// Where the pointer was before the user went to the buttons.
+    pointer: Point,
 }
 
 impl Question {
-    fn hint(&self) -> &'static str {
+    fn hint(&self) -> Option<&'static str> {
         match self.request {
-            None => HINT,
-            Some(PictureRequest::Chosen(_) | PictureRequest::Screen(_)) => PROGRAM_HINT,
-            Some(PictureRequest::Color(_)) => COLOR_HINT,
+            None => None,
+            Some(PictureRequest::Chosen(_) | PictureRequest::Screen(_)) => Some(PROGRAM_HINT),
+            Some(PictureRequest::Color(_)) => Some(COLOR_HINT),
         }
     }
 
@@ -75,10 +76,13 @@ pub struct Screenshots {
     question_picture: ChooserPicture,
     purpose: Option<Purpose>,
     saver: Saver,
+    /// What the user chose the last time.
+    shows_pointer: bool,
 }
 
-fn take(compositor: &mut Compositor, position: Point) {
-    compositor.take_picture((f64::from(position.x), f64::from(position.y)).into());
+fn take(compositor: &mut Compositor, position: Point, pointer: Option<Point>) {
+    let place = |at: Point| (f64::from(at.x), f64::from(at.y)).into();
+    compositor.take_picture(place(position), pointer.map(place));
 }
 
 impl Screenshots {
@@ -88,6 +92,7 @@ impl Screenshots {
             question_picture: ChooserPicture::default(),
             purpose: None,
             saver: Saver::new(),
+            shows_pointer: false,
         }
     }
 
@@ -96,14 +101,18 @@ impl Screenshots {
     }
 
     /// Asks the user for a part of the screen.
-    pub fn ask(&mut self) {
-        self.open(None);
+    pub fn ask(&mut self, compositor: &Compositor, pointer: Point) {
+        self.open(compositor, None, pointer);
     }
 
-    fn open(&mut self, request: Option<PictureRequest>) {
+    fn open(&mut self, compositor: &Compositor, request: Option<PictureRequest>, pointer: Point) {
+        let screen = Rectangle::from_size(compositor.screen().size);
+        let windows = compositor.windows_in(screen).rev();
+        let windows = windows.map(|managed| to_rect(compositor.place_of(managed))).collect();
         self.question = Some(Question {
-            chooser: Chooser::default(),
+            chooser: Chooser::new(to_rect(screen).size(), windows, self.shows_pointer),
             request,
+            pointer,
         });
     }
 
@@ -111,7 +120,7 @@ impl Screenshots {
     pub fn take_for_user(&mut self, compositor: &mut Compositor, area: Option<Rect>, pointer: Point) {
         self.purpose = Some(Purpose::ForUser(area));
         // The middle of a window decides which screen it is on.
-        take(compositor, area.map_or(pointer, |area| area.center()));
+        take(compositor, area.map_or(pointer, |area| area.center()), None);
     }
 
     /// Does what a program asks for, or asks the user first.
@@ -119,9 +128,9 @@ impl Screenshots {
         match request {
             PictureRequest::Screen(answer) => {
                 self.purpose = Some(Purpose::ForProgram(None, answer));
-                take(compositor, pointer);
+                take(compositor, pointer, None);
             }
-            PictureRequest::Chosen(_) | PictureRequest::Color(_) => self.open(Some(request)),
+            PictureRequest::Chosen(_) | PictureRequest::Color(_) => self.open(compositor, Some(request), pointer),
         }
     }
 
@@ -140,7 +149,11 @@ impl Screenshots {
         match press.key {
             Keysym::Escape => self.cancel(),
             Keysym::Return | Keysym::KP_Enter | Keysym::space => self.confirm(compositor),
-            _ => {}
+            key => {
+                if let Some(question) = &mut self.question {
+                    question.chooser.key(key);
+                }
+            }
         }
     }
 
@@ -157,7 +170,11 @@ impl Screenshots {
         match (button, is_pressed) {
             (MouseButton::Left, false) if question.is_for_color() => self.pick_color(compositor, position),
             (MouseButton::Left, true) if question.is_for_color() => {}
-            (MouseButton::Left, true) => question.chooser.press(position),
+            (MouseButton::Left, true) => {
+                if question.chooser.press(position) == Pressed::Shutter {
+                    self.confirm(compositor);
+                }
+            }
             (MouseButton::Left, false) => question.chooser.release(),
             (_, true) => self.cancel(),
             (_, false) => {}
@@ -168,7 +185,7 @@ impl Screenshots {
         let request = self.question.take().and_then(|question| question.request);
         if let Some(PictureRequest::Color(answer)) = request {
             self.purpose = Some(Purpose::Color(position, answer));
-            take(compositor, position);
+            take(compositor, position, None);
         }
     }
 
@@ -178,11 +195,13 @@ impl Screenshots {
             return;
         };
         let area = question.chooser.area();
+        self.shows_pointer = question.chooser.shows_pointer();
+        let pointer = self.shows_pointer.then_some(question.pointer);
         self.purpose = Some(match question.request {
             Some(PictureRequest::Chosen(answer) | PictureRequest::Screen(answer)) => Purpose::ForProgram(area, answer),
             Some(PictureRequest::Color(_)) | None => Purpose::ForUser(area),
         });
-        take(compositor, MAIN_SCREEN);
+        take(compositor, MAIN_SCREEN, pointer);
     }
 
     /// Uses the picture that was asked for, or refuses the program when there is none.
@@ -209,10 +228,14 @@ impl Screenshots {
 
     pub fn paint(&mut self, screen: Size, shade: &Texture, painter: &mut Painter, scene: &mut Scene) {
         if let Some(question) = &self.question {
+            if let Some(hint) = question.hint() {
+                self.question_picture.paint_hint(hint, screen, painter, scene);
+            }
             // Shaded colors would be hard to pick.
-            let shade = (!question.is_for_color()).then_some(shade);
-            let content = (&question.chooser, question.hint());
-            self.question_picture.paint(content, screen, shade, painter, scene);
+            if !question.is_for_color() {
+                self.question_picture.paint(&question.chooser, shade, painter, scene);
+            }
+            scene.target(Rect::from_size(screen), Target::Surface);
         }
     }
 }
