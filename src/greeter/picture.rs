@@ -2,7 +2,7 @@
 
 use jiff::ZonedDateTime;
 use rmutter::Texture;
-use rtk::{Align, Point, Rect, Size, TextStyle, Weight, icons::decode_bitmap};
+use rtk::{Align, Point, Rect, Size, TextStyle, Weight};
 
 use super::{
     POWER_BUTTONS,
@@ -61,14 +61,8 @@ struct DesktopRows {
     hovered: Option<usize>,
 }
 
-/// The name of the desktop, which has letters for a dark background.
-const LOGO: &[u8] = include_bytes!("../../data/logo.png");
-const LOGO_SIZE: Size = Size::new(195.0, 27.0);
-const LOGO_BOTTOM_GAP: f32 = 48.0;
-
 #[derive(Default)]
 pub struct Pictures {
-    logo: Cached<Look>,
     clock: Cached<(Look, String)>,
     accounts: Cached<AccountRows>,
     prompt: Cached<Prompt>,
@@ -93,7 +87,6 @@ impl Pictures {
         scene: &mut Scene,
     ) {
         self.paint_corners(conversation, around, painter, scene);
-        self.paint_logo(around.screen, painter, scene);
         match conversation.stage {
             Stage::Choosing => self.paint_accounts(conversation, around, painter, scene),
             Stage::Done => {}
@@ -101,19 +94,6 @@ impl Pictures {
             Stage::Waiting if conversation.title().is_empty() => {}
             _ => self.paint_prompt(conversation, around, painter, scene),
         }
-    }
-
-    fn paint_logo(&mut self, screen: Size, painter: &Painter, scene: &mut Scene) {
-        let texture = self.logo.get(painter.look, |_| {
-            let mut canvas = painter.canvas(LOGO_SIZE);
-            if let Some(logo) = decode_bitmap(LOGO) {
-                canvas.draw_picture(&logo, Rect::from_size(LOGO_SIZE));
-            }
-            Texture::new(&canvas)
-        });
-        let left = ((screen.width - LOGO_SIZE.width) / 2.0).round();
-        let top = screen.height - LOGO_BOTTOM_GAP - LOGO_SIZE.height;
-        scene.picture(&texture, Rect::new(left, top, LOGO_SIZE.width, LOGO_SIZE.height), 1.0);
     }
 
     fn paint_corners(
