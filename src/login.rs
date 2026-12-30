@@ -14,6 +14,7 @@ use zbus::{Connection, OwnedFd, OwnedObjectPath};
 
 /// How long sleep waits for the locked screen to appear.
 const LOCK_TIME: Duration = Duration::from_secs(2);
+const POWER_BUTTON: &str = "handle-power-key";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginEvent {
@@ -128,6 +129,21 @@ async fn delay_sleep(manager: &LoginManagerProxy<'_>) -> Option<OwnedFd> {
         .ok()
 }
 
+/// Keeps the login manager from switching the computer off at a press of the power button.
+async fn take_power_button(manager: &LoginManagerProxy<'_>) -> Option<OwnedFd> {
+    let taken = manager
+        .inhibit(
+            POWER_BUTTON,
+            "RUNOME",
+            "The desktop decides what the button does",
+            "block",
+        )
+        .await;
+    taken
+        .inspect_err(|error| warn!(%error, "The power button switches the computer off at once"))
+        .ok()
+}
+
 async fn follow_computer(events: &Sender<LoginEvent>, shown: &Receiver<bool>, waker: &Waker) -> zbus::Result<()> {
     let bus = Connection::system().await?;
     follow(&bus, events, shown, || waker.wake()).await
@@ -150,6 +166,7 @@ async fn follow(
     let unlocks = session.receive_unlock().await?.map(|_| Signal::Unlock);
     let mut signals = select_all([sleeps.boxed(), locks.boxed(), unlocks.boxed()]);
     let mut delay = delay_sleep(&manager).await;
+    let _power_button = take_power_button(&manager).await;
     info!("Following the login manager");
     while let Some(signal) = signals.next().await {
         let event = match signal {
@@ -201,10 +218,12 @@ mod tests {
             ObjectPath::from_static_str_unchecked(SESSION)
         }
 
-        fn inhibit(&self, _what: &str, _who: &str, _why: &str, _mode: &str) -> OwnedFd {
+        fn inhibit(&self, what: &str, _who: &str, _why: &str, _mode: &str) -> OwnedFd {
             let (ours, theirs) = UnixStream::pair().expect("sockets are available");
             ours.set_read_timeout(Some(WAIT)).expect("the time is valid");
-            self.delays.send(ours).expect("the test still runs");
+            if what != POWER_BUTTON {
+                self.delays.send(ours).expect("the test still runs");
+            }
             std::os::fd::OwnedFd::from(theirs).into()
         }
     }

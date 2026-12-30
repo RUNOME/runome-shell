@@ -316,15 +316,28 @@ pub fn draw_level(canvas: &mut Canvas, painter: &Painter, rect: Rect, level: f32
     }
 }
 
-fn draw_slider(canvas: &mut Canvas, painter: &mut Painter, slider: &Slider, places: &SliderLayout, is_hovered: bool) {
+fn draw_slider(
+    canvas: &mut Canvas,
+    painter: &mut Painter,
+    slider: &Slider,
+    places: &SliderLayout,
+    hovered: Option<Target>,
+) {
+    let is_button_hovered = slider.kind == SliderKind::Volume && hovered == Some(Target::MuteSpeaker);
     const TRACK_HEIGHT: f32 = 4.0;
     const KNOB_RADIUS: f32 = 9.0;
-    round_button(canvas, painter, slider.symbol, places.button, is_hovered);
+    const HALO_RADIUS: f32 = 14.0;
+    const HALO_OPACITY: f32 = 0.25;
+    round_button(canvas, painter, slider.symbol, places.button, is_button_hovered);
     let center = places.track.center();
     let line = Rect::centered_at(center, Size::new(places.track.width, TRACK_HEIGHT));
     draw_level(canvas, painter, line, slider.level);
     let knob = Point::new(line.x + line.width * slider.level, center.y);
-    canvas.fill_circle(knob, KNOB_RADIUS, painter.palette().text);
+    let color = painter.palette().text;
+    if hovered == Some(Target::Slider(slider.kind)) {
+        canvas.fill_circle(knob, HALO_RADIUS, color.with_opacity(HALO_OPACITY));
+    }
+    canvas.fill_circle(knob, KNOB_RADIUS, color);
 }
 
 /// Returns the level a slider gets when the pointer is at a position.
@@ -363,8 +376,7 @@ fn draw_system(content: &SystemContent, places: &SystemLayout, painter: &mut Pai
     }
     draw_power_list(&mut canvas, painter, content, places.power_list);
     for (slider, place) in content.sliders.iter().zip(&places.sliders) {
-        let is_lit = slider.kind == SliderKind::Volume && hovers(Target::MuteSpeaker);
-        draw_slider(&mut canvas, painter, slider, place, is_lit);
+        draw_slider(&mut canvas, painter, slider, place, content.hovered);
     }
     for (tile, rect) in content.tiles.iter().zip(&places.tiles) {
         draw_tile(&mut canvas, painter, *rect, tile, content.hovered);

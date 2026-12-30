@@ -61,6 +61,8 @@ pub struct PanelContent {
     pub recording: Option<String>,
     /// Whether the keyboard on the screen is open, or nothing when it has no button.
     pub keyboard: Option<bool>,
+    /// The letters of the keyboard layout, or nothing when there is only one.
+    pub layout: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,6 +75,7 @@ pub struct PanelLayout {
     /// The sign that a video is recorded.
     pub recording: Option<Rect>,
     pub keyboard: Option<Rect>,
+    pub layout: Option<Rect>,
 }
 
 #[derive(Default)]
@@ -121,6 +124,8 @@ fn layout(content: &PanelContent, painter: &mut Painter) -> PanelLayout {
         let width = painter.text.measure(length, clock_style()).width.ceil();
         width + SYMBOL_SPACING + SYMBOL_SIZE
     });
+    let letters = content.layout.as_ref();
+    let letters = letters.map(|letters| painter.text.measure(letters, clock_style()).width.ceil());
     PanelLayout {
         activities: button(EDGE_MARGIN, dots),
         clock: button((content.width - clock) / 2.0 - BUTTON_PADDING, clock),
@@ -128,6 +133,7 @@ fn layout(content: &PanelContent, painter: &mut Painter) -> PanelLayout {
         recording: sign(recording),
         sharing: sign(content.is_shared.then_some(SYMBOL_SIZE)),
         keyboard: sign(content.keyboard.map(|_| SYMBOL_SIZE)),
+        layout: sign(letters),
     }
 }
 
@@ -188,6 +194,10 @@ fn draw(content: &PanelContent, places: &PanelLayout, painter: &mut Painter) -> 
         places.clock,
         clock_style().align(Align::Center),
     );
+    if let Some((letters, place)) = content.layout.as_ref().zip(places.layout) {
+        let style = clock_style().align(Align::Center);
+        painter.text.draw(&mut canvas, letters, place, style);
+    }
     draw_notice(&mut canvas, content.notice, places.clock, painter);
     let mut x = places.system.x + BUTTON_PADDING;
     for name in &content.symbols {
@@ -276,6 +286,9 @@ impl Panel {
         }
         if let Some(sign) = places.keyboard {
             scene.target(sign, Target::ScreenKeyboard);
+        }
+        if let Some(letters) = places.layout {
+            scene.target(letters, Target::KeyboardLayout);
         }
         scene.target(whole, Target::Surface);
         places

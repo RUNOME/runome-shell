@@ -1,4 +1,4 @@
-//! The application switcher shown while Alt is held.
+//! The switcher shown while Alt or Super is held, for windows, screens, keyboard layouts and parts of the desktop.
 
 use rmutter::{Texture, WindowId};
 use rtk::{Align, Point, Rect, Size, TextStyle, Weight};
@@ -6,6 +6,8 @@ use rtk::{Align, Point, Rect, Size, TextStyle, Weight};
 use crate::{
     painter::{Cached, Look, Painter, TEXT_SIZE},
     scene::Scene,
+    screen_use::ScreenUse,
+    shell::shortcuts::DesktopPart,
 };
 
 const ICON_SIZE: f32 = 96.0;
@@ -13,16 +15,34 @@ const TILE_PADDING: f32 = 12.0;
 const PADDING: f32 = 18.0;
 const NAME_HEIGHT: f32 = 30.0;
 const RADIUS: f32 = 32.0;
+/// Share of a tile that letters take instead of a picture.
+const LETTERS_SHARE: f32 = 0.4;
 const TILE_RADIUS: f32 = 18.0;
 /// Share of the screen width the switcher may take.
 const MAX_WIDTH_SHARE: f32 = 0.9;
 
-/// One application and the window it was last used in.
+/// What the user can switch to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// An application, by the window it was last used in.
+    Window(WindowId),
+    Screens(ScreenUse),
+    Layout(String),
+    Part(DesktopPart),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ItemPicture {
+    Icon(String),
+    Symbol(&'static str),
+    Letters(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwitcherItem {
-    pub window: WindowId,
+    pub choice: Choice,
     pub name: String,
-    pub icon: String,
+    pub picture: ItemPicture,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,10 +65,16 @@ impl Switcher {
         !self.items.is_empty()
     }
 
-    /// Opens the switcher on the application used before the current one.
-    pub fn open(&mut self, items: Vec<SwitcherItem>, is_backward: bool) {
+    /// Returns whether the open items are of the same kind as another one.
+    pub fn has_kind_of(&self, other: Option<&SwitcherItem>) -> bool {
+        let kind = |item: &SwitcherItem| std::mem::discriminant(&item.choice);
+        self.is_open() && self.items.first().map(kind) == other.map(kind)
+    }
+
+    /// Opens the switcher on the item next to the current one.
+    pub fn open(&mut self, items: Vec<SwitcherItem>, current: usize, is_backward: bool) {
         self.items = items;
-        self.selected = 0;
+        self.selected = current;
         self.step(is_backward);
     }
 
@@ -61,9 +87,9 @@ impl Switcher {
         self.selected = (self.selected + step) % count;
     }
 
-    /// Closes the switcher and returns the chosen window.
-    pub fn finish(&mut self) -> Option<WindowId> {
-        let chosen = self.items.get(self.selected).map(|item| item.window);
+    /// Closes the switcher and returns what was chosen.
+    pub fn finish(&mut self) -> Option<Choice> {
+        let chosen = self.items.get(self.selected).map(|item| item.choice.clone());
         self.items.clear();
         chosen
     }
@@ -108,11 +134,19 @@ fn draw(content: &Content, size: Size, painter: &mut Painter) -> Texture {
             );
             painter.text.draw(&mut canvas, &item.name, name, style);
         }
-        painter.icon(
-            &mut canvas,
-            &[&item.icon, "application-x-executable"],
-            rect.inset(TILE_PADDING),
-        );
+        let place = rect.inset(TILE_PADDING);
+        match &item.picture {
+            ItemPicture::Icon(icon) => painter.icon(&mut canvas, &[icon, "application-x-executable"], place),
+            ItemPicture::Symbol(symbol) => {
+                painter.symbol(&mut canvas, symbol, place.inset(place.width / 4.0), palette.text);
+            }
+            ItemPicture::Letters(letters) => {
+                let style = TextStyle::new(place.height * LETTERS_SHARE, palette.text)
+                    .weight(Weight::Bold)
+                    .align(Align::Center);
+                painter.text.draw(&mut canvas, letters, place, style);
+            }
+        }
     }
     Texture::new(&canvas)
 }

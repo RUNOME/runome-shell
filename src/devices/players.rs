@@ -17,7 +17,14 @@ pub enum PlayerCommand {
     Next,
     Previous,
     Stop,
+    Rewind,
+    FastForward,
+    Repeat,
+    Shuffle,
 }
+
+/// How far one press of a key goes in a track.
+const SKIP_MICROSECONDS: i64 = 10_000_000;
 
 #[zbus::proxy(
     interface = "org.mpris.MediaPlayer2.Player",
@@ -28,6 +35,15 @@ trait Player {
     fn next(&self) -> zbus::Result<()>;
     fn previous(&self) -> zbus::Result<()>;
     fn stop(&self) -> zbus::Result<()>;
+    fn seek(&self, offset_microseconds: i64) -> zbus::Result<()>;
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn loop_status(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn set_loop_status(&self, status: &str) -> zbus::Result<()>;
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn shuffle(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_shuffle(&self, is_on: bool) -> zbus::Result<()>;
     #[zbus(property(emits_changed_signal = "false"))]
     fn playback_status(&self) -> zbus::Result<String>;
 }
@@ -86,5 +102,16 @@ async fn run(command: PlayerCommand) -> zbus::Result<()> {
         PlayerCommand::Next => player.next().await,
         PlayerCommand::Previous => player.previous().await,
         PlayerCommand::Stop => player.stop().await,
+        PlayerCommand::Rewind => player.seek(-SKIP_MICROSECONDS).await,
+        PlayerCommand::FastForward => player.seek(SKIP_MICROSECONDS).await,
+        PlayerCommand::Repeat => {
+            let next = match player.loop_status().await?.as_str() {
+                "None" => "Playlist",
+                "Playlist" => "Track",
+                _ => "None",
+            };
+            player.set_loop_status(next).await
+        }
+        PlayerCommand::Shuffle => player.set_shuffle(!player.shuffle().await?).await,
     }
 }

@@ -1,5 +1,7 @@
 //! Puts the parts of the desktop together and reacts to the user.
 
+pub mod shortcuts;
+
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -28,6 +30,7 @@ use runome_settings_daemon::{
 };
 use tracing::{debug, error, warn};
 
+use self::shortcuts::{ShortcutState, layout_letters};
 use crate::{
     app_grid::{self, DraggedApp, GridItem},
     background::Background,
@@ -58,7 +61,7 @@ use crate::{
     sharing::Sharing,
     status::Status,
     swipe::{Moved, SwipeState},
-    switcher::{Switcher, SwitcherItem},
+    switcher::{Choice, ItemPicture, Switcher, SwitcherItem},
     system_menu::{self, SystemContent, SystemMenu, power_items, slider_level},
     targets::{SettingsPage, SliderKind, Target, Targets},
     title_bars::TitleBars,
@@ -79,6 +82,8 @@ const UNTIL_NEXT_SECOND: Duration = Duration::from_secs(1);
 const DRAG_DISTANCE: f32 = 10.0;
 /// How much one press of a key changes the volume or brightness.
 const LEVEL_STEP: f32 = 0.05;
+/// How much a press changes the volume while Shift is held.
+const PRECISE_LEVEL_STEP: f32 = 0.02;
 /// Keyboards have only a few steps of brightness.
 const KEYBOARD_LIGHT_STEP: f32 = 0.34;
 
@@ -111,6 +116,7 @@ pub struct RunomeShell {
     context_menu: Option<ContextMenu>,
     run_dialog: Option<RunDialog>,
     switcher: Switcher,
+    shortcuts: ShortcutState,
     snap_preview: Cached<(Look, Size)>,
     title_bars: TitleBars,
     targets: Targets,
@@ -252,6 +258,7 @@ fn preferences(settings: &Settings) -> Preferences {
         keyboard_layout: (layout.to_owned(), variant.to_owned()),
         input_method: input_method_command(&settings.input_method),
         screens: settings.screens.iter().map(screen_preference).collect(),
+        is_mirroring: settings.is_mirroring,
     }
 }
 
@@ -286,6 +293,7 @@ impl RunomeShell {
             context_menu: None,
             run_dialog: None,
             switcher: Switcher::default(),
+            shortcuts: ShortcutState::default(),
             snap_preview: Cached::default(),
             title_bars: TitleBars::default(),
             targets: Targets::default(),
@@ -393,6 +401,32 @@ impl RunomeShell {
         }
     }
 
+    /// Goes to the next quarter of the brightness, and from the brightest to the darkest.
+    fn cycle_brightness(&mut self) {
+        const LEVELS: f32 = 4.0;
+        if let Some(devices) = &mut self.devices {
+            devices.brightness.read();
+            if let Some(level) = devices.brightness.level() {
+                let next = (level * LEVELS + LEVEL_STEP).floor() + 1.0;
+                let is_past_end = next > LEVELS;
+                devices
+                    .brightness
+                    .set(if is_past_end { LEVEL_STEP } else { next / LEVELS });
+            }
+        }
+    }
+
+    fn show_battery(&mut self) {
+        const FULL_PERCENT: f32 = 100.0;
+        if let Some(battery) = self.status.battery {
+            let content = LevelContent {
+                symbol: "battery-symbolic",
+                detail: PopupDetail::Level(battery.percent as f32 / FULL_PERCENT),
+            };
+            self.level_popup.show(content, Instant::now());
+        }
+    }
+
     fn change_keyboard_light(&mut self, change: f32) {
         if let Some(devices) = &mut self.devices {
             devices.keyboard_light.read();
@@ -413,12 +447,14 @@ impl RunomeShell {
     fn level_after(&self, key: MediaKey) -> Option<LevelContent> {
         let devices = self.devices.as_ref()?;
         match key {
-            MediaKey::VolumeUp | MediaKey::VolumeDown | MediaKey::Mute => {
-                devices.sound.state().speaker.map(|speaker| LevelContent {
-                    symbol: speaker.symbol(),
-                    detail: PopupDetail::Level(if speaker.is_muted { 0.0 } else { speaker.volume }),
-                })
-            }
+            MediaKey::VolumeUp
+            | MediaKey::VolumeDown
+            | MediaKey::PreciseVolumeUp
+            | MediaKey::PreciseVolumeDown
+            | MediaKey::Mute => devices.sound.state().speaker.map(|speaker| LevelContent {
+                symbol: speaker.symbol(),
+                detail: PopupDetail::Level(if speaker.is_muted { 0.0 } else { speaker.volume }),
+            }),
             MediaKey::MicrophoneMute => devices.sound.state().microphone.map(|microphone| LevelContent {
                 symbol: if microphone.is_muted {
                     "microphone-disabled-symbolic"
@@ -427,10 +463,12 @@ impl RunomeShell {
                 },
                 detail: PopupDetail::Nothing,
             }),
-            MediaKey::BrightnessUp | MediaKey::BrightnessDown => devices.brightness.level().map(|level| LevelContent {
-                symbol: "display-brightness-symbolic",
-                detail: PopupDetail::Level(level),
-            }),
+            MediaKey::BrightnessUp | MediaKey::BrightnessDown | MediaKey::BrightnessCycle => {
+                devices.brightness.level().map(|level| LevelContent {
+                    symbol: "display-brightness-symbolic",
+                    detail: PopupDetail::Level(level),
+                })
+            }
             MediaKey::KeyboardLightUp | MediaKey::KeyboardLightDown | MediaKey::KeyboardLight => {
                 devices.keyboard_light.level().map(|level| LevelContent {
                     symbol: "keyboard-brightness-symbolic",
@@ -445,7 +483,15 @@ impl RunomeShell {
                 },
                 detail: PopupDetail::Nothing,
             }),
-            MediaKey::PlayPause | MediaKey::NextTrack | MediaKey::PreviousTrack | MediaKey::Stop => None,
+            MediaKey::PlayPause
+            | MediaKey::NextTrack
+            | MediaKey::PreviousTrack
+            | MediaKey::Stop
+            | MediaKey::Rewind
+            | MediaKey::FastForward
+            | MediaKey::RepeatTracks
+            | MediaKey::ShuffleTracks
+            | MediaKey::Battery => None,
         }
     }
 
@@ -459,6 +505,8 @@ impl RunomeShell {
         match key {
             MediaKey::VolumeUp => self.change_volume(LEVEL_STEP),
             MediaKey::VolumeDown => self.change_volume(-LEVEL_STEP),
+            MediaKey::PreciseVolumeUp => self.change_volume(PRECISE_LEVEL_STEP),
+            MediaKey::PreciseVolumeDown => self.change_volume(-PRECISE_LEVEL_STEP),
             MediaKey::Mute => {
                 if let Some(devices) = &mut self.devices {
                     devices.sound.toggle_speaker();
@@ -471,6 +519,7 @@ impl RunomeShell {
             }
             MediaKey::BrightnessUp => self.change_brightness(LEVEL_STEP),
             MediaKey::BrightnessDown => self.change_brightness(-LEVEL_STEP),
+            MediaKey::BrightnessCycle => self.cycle_brightness(),
             MediaKey::KeyboardLightUp => self.change_keyboard_light(KEYBOARD_LIGHT_STEP),
             MediaKey::KeyboardLightDown => self.change_keyboard_light(-KEYBOARD_LIGHT_STEP),
             MediaKey::KeyboardLight => {
@@ -486,6 +535,11 @@ impl RunomeShell {
             MediaKey::NextTrack => self.send_to_player(PlayerCommand::Next),
             MediaKey::PreviousTrack => self.send_to_player(PlayerCommand::Previous),
             MediaKey::Stop => self.send_to_player(PlayerCommand::Stop),
+            MediaKey::Rewind => self.send_to_player(PlayerCommand::Rewind),
+            MediaKey::FastForward => self.send_to_player(PlayerCommand::FastForward),
+            MediaKey::RepeatTracks => self.send_to_player(PlayerCommand::Repeat),
+            MediaKey::ShuffleTracks => self.send_to_player(PlayerCommand::Shuffle),
+            MediaKey::Battery => self.show_battery(),
         }
         if let Some(level) = self.level_after(key) {
             self.level_popup.show(level, Instant::now());
@@ -797,11 +851,9 @@ impl RunomeShell {
         if compositor.idle_time() < STATUS_INTERVAL {
             self.has_suspended = false;
         }
-        if self.until_suspend(compositor) == Some(Duration::ZERO)
-            && let Some(session) = &self.session
-        {
+        if self.until_suspend(compositor) == Some(Duration::ZERO) && self.session.is_some() {
             self.has_suspended = true;
-            session.suspend();
+            self.sleep();
         }
     }
 
@@ -816,17 +868,6 @@ impl RunomeShell {
     }
 
     fn paint_panel(&mut self, compositor: &Compositor, clock: &ZonedDateTime, scene: &mut Scene) {
-        let is_panel_target = |target: &Target| {
-            matches!(
-                target,
-                Target::Activities
-                    | Target::Clock
-                    | Target::SystemMenu
-                    | Target::StopSharing
-                    | Target::StopRecording
-                    | Target::ScreenKeyboard
-            )
-        };
         let is_overview = self.overview.is_open();
         let content = PanelContent {
             look: self.painter.look,
@@ -840,7 +881,7 @@ impl RunomeShell {
                 .map(|battery| format!("{}%", battery.percent)),
             workspace_count: compositor.workspaces().count(),
             active_workspace: compositor.workspaces().active(),
-            hovered: self.hovered.filter(is_panel_target),
+            hovered: self.hovered.filter(|target| target.is_on_panel()),
             open: self
                 .menu
                 .map(Menu::button)
@@ -850,6 +891,7 @@ impl RunomeShell {
             is_shared: self.sharing.as_ref().is_some_and(Sharing::is_active),
             recording: self.recorder.length(self.painted_at).map(recording::length_text),
             keyboard: self.keyboard.is_offered().then_some(self.keyboard.is_open()),
+            layout: self.layout_letters(),
         };
         let mut front = Scene::default();
         let places = self.panel.paint(content, &mut self.painter, &mut front);
@@ -906,6 +948,13 @@ impl RunomeShell {
             Texture::new(&canvas)
         });
         scene.picture(&texture, rect, 1.0);
+    }
+
+    /// Returns the letters of the keyboard layout when there are several to choose from.
+    fn layout_letters(&self) -> Option<String> {
+        let settings = self.settings_link.as_ref()?.settings();
+        let has_choice = settings.keyboard_layouts.len() > 1;
+        has_choice.then(|| layout_letters(&settings.keyboard_layout))
     }
 
     fn notice(&self) -> Notice {
@@ -1430,9 +1479,7 @@ impl RunomeShell {
             Target::SettingsPage(page) => self.open_settings_page(compositor, page),
             Target::Suspend => {
                 self.menu = None;
-                if let Some(session) = &self.session {
-                    session.suspend();
-                }
+                self.sleep();
             }
             Target::Leave(ending) => self.ask_to_leave(ending),
             Target::Notification(id) => self.open_notification(compositor, id),
@@ -1462,6 +1509,7 @@ impl RunomeShell {
                 let strokes = self.keyboard.toggle();
                 screen_keyboard::send(compositor, strokes);
             }
+            Target::KeyboardLayout => self.next_layout(),
             Target::Search => self.keyboard.invite(),
             Target::Window(id) => self.show_window(compositor, id),
             Target::CloseWindow(id) => compositor.close_window(id),
@@ -1622,6 +1670,7 @@ impl RunomeShell {
         until_idle
             .into_iter()
             .chain([until_banner_ends, until_popup_ends, self.recorder.until_change()])
+            .chain([self.until_choice(self.painted_at)])
             .flatten()
             .fold(until_clock_changes, Duration::min)
     }
@@ -1737,9 +1786,9 @@ impl RunomeShell {
             }
             let app = self.apps.of_window(&app_id).map(|index| &self.apps.apps()[index]);
             items.push(SwitcherItem {
-                window: id,
+                choice: Choice::Window(id),
                 name: app.map_or_else(|| window.title(), |app| app.name.clone()),
-                icon: app.map_or_else(|| app_id.clone(), |app| app.icon.clone()),
+                picture: ItemPicture::Icon(app.map_or_else(|| app_id.clone(), |app| app.icon.clone())),
             });
             seen.push(app_id);
         }
@@ -1767,6 +1816,9 @@ impl RunomeShell {
             self.name_key(press);
             return;
         }
+        if !self.overview.is_searching() && self.focus_key(compositor, press) {
+            return;
+        }
         if self.overview.grid.is_folder_open() && press.key == Keysym::Escape {
             self.overview.grid.close_folder();
             return;
@@ -1783,6 +1835,7 @@ impl RunomeShell {
                 }
             }
             Keysym::Left | Keysym::Right => self.arrow_pressed(compositor, press.key == Keysym::Right),
+            Keysym::Page_Up | Keysym::Page_Down => self.step_view(compositor, press.key == Keysym::Page_Down),
             _ => {
                 if let Some(character) = press.character {
                     self.overview.type_character(character);
@@ -1909,6 +1962,7 @@ impl Shell for RunomeShell {
         self.follow_background(compositor, now);
         self.follow_notifications(compositor, now);
         self.follow_keyboard(compositor);
+        self.follow_choice(compositor, now);
         compositor.redraw_after(self.next_paint(compositor, &clock));
         if self.lock_screen.is_some() {
             if !was_locked {
@@ -2069,11 +2123,23 @@ impl Shell for RunomeShell {
     fn has_keyboard(&self) -> bool {
         let has_question = self.has_dialog() || self.screenshots.is_asking();
         let has_menu = self.menu.is_some() || self.context_menu.is_some();
-        has_question || has_menu || self.overview.is_open() || self.switcher.is_open()
+        let has_part = self.shortcuts.part.is_some();
+        has_question || has_menu || has_part || self.overview.is_open() || self.switcher.is_open()
+    }
+
+    fn has_switcher(&self) -> bool {
+        self.switcher.is_open()
     }
 
     fn pointer_moved(&mut self, compositor: &mut Compositor, position: Point) -> bool {
+        let has_moved = self.pointer != position;
         self.pointer = position;
+        if self.shortcuts.key_target.is_some() {
+            if !has_moved {
+                return self.has_keyboard();
+            }
+            self.give_keyboard_back();
+        }
         self.dash.pointer_left();
         self.other_screens
             .iter_mut()
@@ -2143,6 +2209,9 @@ impl Shell for RunomeShell {
             self.pressed = None;
             self.menu = None;
             return false;
+        }
+        if is_pressed {
+            self.give_keyboard_back();
         }
         let is_ours = target.is_some() || self.has_keyboard();
         if is_pressed {
@@ -2289,6 +2358,10 @@ impl Shell for RunomeShell {
         if self.screenshots.is_asking() {
             self.screenshots.key(compositor, press);
         } else if self.has_dialog() {
+            // The buttons of the question to leave are the only ones the arrows reach.
+            if self.dialog.is_some() && self.focus_key(compositor, press) {
+                return;
+            }
             match press.key {
                 Keysym::Escape => self.close_question(),
                 Keysym::Return | Keysym::KP_Enter => self.confirm_question(compositor),
@@ -2309,15 +2382,18 @@ impl Shell for RunomeShell {
                 self.run_menu_command(compositor, command);
             }
         } else if self.switcher.is_open() {
-            if press.key == Keysym::Escape {
-                self.switcher.finish();
-            }
+            self.switcher_key(compositor, press.key);
         } else if self.menu.is_some() {
             if press.key == Keysym::Escape {
                 self.menu = None;
+                self.give_keyboard_back();
+            } else {
+                self.focus_key(compositor, press);
             }
         } else if self.overview.is_open() {
             self.overview_key(compositor, press);
+        } else if press.key == Keysym::Escape || !self.focus_key(compositor, press) {
+            self.give_keyboard_back();
         }
     }
 
@@ -2326,7 +2402,11 @@ impl Shell for RunomeShell {
         if self.has_dialog()
             && !matches!(
                 action,
-                ShellAction::Lock | ShellAction::WorkspaceChanged | ShellAction::FinishSwitch | ShellAction::Media(_)
+                ShellAction::Lock
+                    | ShellAction::PowerButton
+                    | ShellAction::WorkspaceChanged
+                    | ShellAction::FinishSwitch
+                    | ShellAction::Media(_)
             )
         {
             return;
@@ -2338,9 +2418,26 @@ impl Shell for RunomeShell {
         );
         if !is_by_itself {
             self.context_menu = None;
+            self.give_keyboard_back();
         }
         match action {
-            ShellAction::ToggleOverview => self.toggle_overview(stage::WINDOWS),
+            ShellAction::ToggleOverview => self.super_pressed(Instant::now()),
+            ShellAction::ShiftOverview { is_up } => self.shift_overview(is_up),
+            ShellAction::Search => {
+                self.menu = None;
+                self.overview.show(stage::WINDOWS);
+            }
+            ShellAction::FocusMessage => self.focus_message(),
+            ShellAction::OpenPinnedAgain(place) => self.open_pinned_again(compositor, place),
+            ShellAction::ShowHelp => self.show_help(compositor),
+            ShellAction::ToggleScreenReader => self.toggle_screen_reader(compositor),
+            ShellAction::TurnScreen => self.turn_screen(compositor),
+            ShellAction::PowerButton => self.power_button_pressed(),
+            ShellAction::SwitchScreens { is_backward, is_held } => {
+                self.switch_screens(compositor, is_backward, is_held);
+            }
+            ShellAction::SwitchLayout { is_backward, is_held } => self.switch_layout(is_backward, is_held),
+            ShellAction::SwitchPart { is_backward } => self.switch_part(is_backward),
             ShellAction::Media(key) => self.media_key(key),
             ShellAction::Lock => self.lock(compositor),
             ShellAction::ToggleMessages => self.toggle_menu(Menu::Calendar),
@@ -2365,17 +2462,10 @@ impl Shell for RunomeShell {
                 }
             }
             ShellAction::ToggleAppGrid => self.toggle_overview(stage::APPS),
-            ShellAction::SwitchWindows { is_backward } if self.switcher.is_open() => self.switcher.step(is_backward),
-            ShellAction::SwitchWindows { is_backward } => {
-                self.menu = None;
-                let items = self.switcher_items(compositor);
-                self.switcher.open(items, is_backward);
-            }
-            ShellAction::FinishSwitch => {
-                if let Some(id) = self.switcher.finish() {
-                    self.show_window(compositor, id);
-                }
-            }
+            ShellAction::SwitchWindows { is_backward } => self.switch_windows(compositor, is_backward),
+            // Without a held modifier the time decides, not the end of a press.
+            ShellAction::FinishSwitch if self.shortcuts.choice_at.is_some() => {}
+            ShellAction::FinishSwitch => self.finish_switch(compositor),
             ShellAction::TakePicture(part) => self.start_picture(compositor, part),
             ShellAction::RecordScreen => self.record_screen(compositor),
             ShellAction::WorkspaceChanged => {

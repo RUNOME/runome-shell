@@ -20,6 +20,7 @@ pub enum SettingsPage {
     Appearance,
     Displays,
     Dock,
+    Keyboard,
 }
 
 impl SettingsPage {
@@ -31,6 +32,7 @@ impl SettingsPage {
             SettingsPage::Appearance => "appearance",
             SettingsPage::Displays => "displays",
             SettingsPage::Dock => "dock",
+            SettingsPage::Keyboard => "keyboard",
         }
     }
 }
@@ -81,6 +83,8 @@ pub enum Target {
     StopRecording,
     /// The button on the panel that shows or hides the keyboard on the screen.
     ScreenKeyboard,
+    /// The letters of the keyboard layout on the panel, which go on to the next layout.
+    KeyboardLayout,
     Search,
     Window(WindowId),
     CloseWindow(WindowId),
@@ -109,6 +113,20 @@ pub enum Target {
 }
 
 impl Target {
+    /// Returns whether the part is a button on the panel.
+    pub fn is_on_panel(self) -> bool {
+        matches!(
+            self,
+            Target::Activities
+                | Target::Clock
+                | Target::SystemMenu
+                | Target::StopSharing
+                | Target::StopRecording
+                | Target::ScreenKeyboard
+                | Target::KeyboardLayout
+        )
+    }
+
     /// Returns whether the part belongs to a menu, which stays open when it is clicked.
     pub fn is_in_menu(self) -> bool {
         matches!(
@@ -163,6 +181,11 @@ impl Targets {
     /// Adds a part behind the ones added before.
     pub fn add(&mut self, rect: Rect, target: Target) {
         self.areas.push((rect, target));
+    }
+
+    /// Returns every part, front to back.
+    pub fn all(&self) -> &[(Rect, Target)] {
+        &self.areas
     }
 
     /// Returns where a part is, if it is on the screen.
