@@ -526,7 +526,7 @@ mod tests {
             ),
         };
         let places = system_layout(&content);
-        assert_eq!(places.tiles.len(), 2);
+        assert_eq!(places.tiles.len(), 3);
         assert!(places.tiles[0].bottom() < places.size.height);
     }
 }
