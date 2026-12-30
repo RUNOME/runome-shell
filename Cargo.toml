@@ -22,11 +22,11 @@ rustix = { version = "1", features = ["process", "time"] }
 serde = { version = "1", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
-zbus = "6"
+zbus = "6.10"
 zeroize = "1"
 
 [dev-dependencies]
-zbus = { version = "6", features = ["p2p"] }
+zbus = { version = "6.10", features = ["p2p"] }
 
 [lints.rust]
 unsafe_code = "deny"

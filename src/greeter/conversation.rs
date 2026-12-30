@@ -29,6 +29,8 @@ pub struct Conversation {
     pub selected: usize,
     /// The place in the list of desktops.
     pub desktop: usize,
+    /// Whether the user chose the desktop, which then counts more than the last one of an account.
+    is_desktop_chosen: bool,
     pub message: String,
     /// The account that logs in.
     account: String,
@@ -45,6 +47,7 @@ impl Conversation {
             last_desktops: Vec::new(),
             selected: 0,
             desktop: 0,
+            is_desktop_chosen: false,
             message: String::new(),
             account: String::new(),
             typed: typing::empty_text(),
@@ -124,6 +127,9 @@ impl Conversation {
 
     /// Chooses the desktop the selected account used last.
     fn follow_account(&mut self) {
+        if self.is_desktop_chosen {
+            return;
+        }
         let account = self.accounts.get(self.selected).map(|account| &account.name);
         let last = self.last_desktops.iter().find(|(name, _)| Some(name) == account);
         let place = last.and_then(|(_, wanted)| self.desktops.iter().position(|desktop| desktop.id == *wanted));
@@ -156,6 +162,7 @@ impl Conversation {
     /// Uses another desktop, for which a login that is under way starts over.
     pub fn use_desktop(&mut self, place: usize) -> Option<FromGreeter> {
         self.desktop = place;
+        self.is_desktop_chosen = true;
         let is_under_way = matches!(self.stage, Stage::Asking { .. } | Stage::Waiting);
         (is_under_way && !self.account.is_empty()).then(|| self.begin())
     }
@@ -164,6 +171,8 @@ impl Conversation {
     pub fn cancel(&mut self) -> Option<FromGreeter> {
         let was_under_way = matches!(self.stage, Stage::Asking { .. } | Stage::Waiting);
         self.has_answered = false;
+        // The next login may be for somebody else.
+        self.is_desktop_chosen = false;
         self.message.clear();
         self.go_back();
         was_under_way.then_some(FromGreeter::Cancel)
@@ -274,6 +283,15 @@ mod tests {
         conversation.key(press(Keysym::Escape));
         conversation.key(press(Keysym::Up));
         assert_eq!(conversation.key(press(Keysym::Return)), begin("amy", "runome"));
+    }
+
+    #[test]
+    fn a_chosen_desktop_stays_when_the_account_is_chosen() {
+        let mut conversation = started();
+        assert_eq!(conversation.use_desktop(1), None);
+        assert_eq!(conversation.choose(0), begin("amy", "sway"));
+        conversation.cancel();
+        assert_eq!(conversation.choose(0), begin("amy", "runome"));
     }
 
     #[test]

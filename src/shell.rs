@@ -39,7 +39,9 @@ use crate::{
     lock_screen::{LockScreen, Surroundings},
     login::{LoginEvent, LoginWatch},
     menus::{CalendarContent, Menu, Menus, message_area},
-    notifications::{self, Cards, CloseReason, DEFAULT_ACTION, ListView, NotificationEvent, NotificationServer, Tray},
+    notifications::{
+        self, Cards, CloseReason, DEFAULT_ACTION, ListView, Notification, NotificationEvent, NotificationServer, Tray,
+    },
     overview::{Overview, OverviewContext, SETTINGS_APP},
     painter::{Cached, Look, Painter},
     panel::{ClockStyle, Notice, Panel, PanelContent, clock_text},
@@ -825,10 +827,26 @@ impl RunomeShell {
         }
     }
 
+    /// Returns whether the user does not want messages of the program.
+    fn is_quiet_app(&self, notification: &Notification) -> bool {
+        let quiet = self.settings_link.as_ref().map(|link| &link.settings().quiet_apps);
+        let Some(quiet) = quiet.filter(|quiet| !quiet.is_empty()) else {
+            return false;
+        };
+        let by_id = notification.app_id.as_ref().and_then(|id| self.apps.position(id));
+        let app = by_id
+            .or_else(|| self.apps.of_window(&notification.app_name))
+            .or_else(|| self.apps.with_name(&notification.app_name));
+        app.is_some_and(|app| quiet.contains(&self.apps.apps()[app].id))
+    }
+
     /// Takes in new messages and decides which one is on the screen.
     fn follow_notifications(&mut self, compositor: &Compositor, now: Instant) {
         while let Some(event) = self.notices.as_ref().and_then(NotificationServer::event) {
             match event {
+                NotificationEvent::Shown(notification) if self.is_quiet_app(&notification) => {
+                    self.report_closed(notification.id, CloseReason::Expired);
+                }
                 NotificationEvent::Shown(notification) => {
                     for old in self.tray.add(*notification, now) {
                         self.report_closed(old, CloseReason::Expired);
