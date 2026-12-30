@@ -6,18 +6,22 @@ mod saver;
 use std::io;
 
 use futures::channel::oneshot;
-use rmutter::{Compositor, KeyPress, Keysym, MouseButton, Picture, Rectangle, Texture};
-use rtk::{Point, Rect, Size};
+use rmutter::{Compositor, KeyPress, Keysym, MouseButton, Picture, Rectangle, ShareSource, Texture, WindowId};
+use rtk::{Point, Rect};
 
-pub use self::saver::{ColorParts, Saved, notification};
+pub use self::saver::{ColorParts, NOTIFICATION_ID, Saved, notification};
 use self::{
     chooser::{Chooser, ChooserPicture, Pressed},
     saver::{Saver, color_at},
 };
-use crate::{layout::to_rect, painter::Painter, scene::Scene, targets::Target};
+use crate::{
+    layout::to_rect,
+    painter::Painter,
+    recording::{Part, Wish},
+    scene::Scene,
+    targets::Target,
+};
 
-/// Where the main screen starts.
-const MAIN_SCREEN: Point = Point::new(0.0, 0.0);
 const PROGRAM_HINT: &str = "A program asks for a picture";
 const COLOR_HINT: &str = "A program asks for a color. Click on it. Esc cancels.";
 
@@ -51,6 +55,8 @@ enum Purpose {
 
 struct Question {
     chooser: Chooser,
+    /// The windows in the order the chooser counts them.
+    windows: Vec<WindowId>,
     /// The program that asks, or nothing when the user pressed a key.
     request: Option<PictureRequest>,
     /// Where the pointer was before the user went to the buttons.
@@ -76,8 +82,36 @@ pub struct Screenshots {
     question_picture: ChooserPicture,
     purpose: Option<Purpose>,
     saver: Saver,
+    /// The video the user asked for.
+    video: Option<Wish>,
     /// What the user chose the last time.
     shows_pointer: bool,
+}
+
+/// Returns what the user wants a video of.
+fn video_wish(compositor: &Compositor, question: &Question, shows_pointer: bool) -> Option<Wish> {
+    let window = question
+        .chooser
+        .window()
+        .and_then(|number| question.windows.get(number));
+    if let Some(window) = window {
+        return Some(Wish {
+            source: ShareSource::Window(*window),
+            part: None,
+            shows_pointer,
+        });
+    }
+    let place = question.chooser.screen();
+    let screens = compositor.screens().into_iter();
+    let screen = screens.into_iter().find(|screen| to_rect(screen.area) == place)?;
+    let source = ShareSource::Screen(screen.name);
+    let size_px = compositor.share_size_px(&source)?;
+    let area = question.chooser.area();
+    Some(Wish {
+        source,
+        part: area.map(|area| Part::new(area, place, size_px)),
+        shows_pointer,
+    })
 }
 
 fn take(compositor: &mut Compositor, position: Point, pointer: Option<Point>) {
@@ -92,6 +126,7 @@ impl Screenshots {
             question_picture: ChooserPicture::default(),
             purpose: None,
             saver: Saver::new(),
+            video: None,
             shows_pointer: false,
         }
     }
@@ -101,16 +136,32 @@ impl Screenshots {
     }
 
     /// Asks the user for a part of the screen.
-    pub fn ask(&mut self, compositor: &Compositor, pointer: Point) {
-        self.open(compositor, None, pointer);
+    pub fn ask(&mut self, compositor: &Compositor, pointer: Point, is_video: bool) {
+        self.open(compositor, None, pointer, Some(is_video));
     }
 
-    fn open(&mut self, compositor: &Compositor, request: Option<PictureRequest>, pointer: Point) {
-        let screen = Rectangle::from_size(compositor.screen().size);
-        let windows = compositor.windows_in(screen).rev();
-        let windows = windows.map(|managed| to_rect(compositor.place_of(managed))).collect();
+    /// Returns the video the user just asked for.
+    pub fn take_video(&mut self) -> Option<Wish> {
+        self.video.take()
+    }
+
+    fn open(
+        &mut self,
+        compositor: &Compositor,
+        request: Option<PictureRequest>,
+        pointer: Point,
+        is_video: Option<bool>,
+    ) {
+        let screens = compositor.screens_for_shell();
+        let desktop = screens.iter().copied().reduce(Rectangle::merge).unwrap_or_default();
+        let windows = compositor.windows_in(desktop).rev();
+        let (windows, places) = windows
+            .map(|managed| (managed.id(), to_rect(compositor.place_of(managed))))
+            .unzip();
+        let screens = screens.into_iter().map(to_rect).collect();
         self.question = Some(Question {
-            chooser: Chooser::new(to_rect(screen).size(), windows, self.shows_pointer),
+            chooser: Chooser::new(screens, places, self.shows_pointer, is_video),
+            windows,
             request,
             pointer,
         });
@@ -130,7 +181,7 @@ impl Screenshots {
                 self.purpose = Some(Purpose::ForProgram(None, answer));
                 take(compositor, pointer, None);
             }
-            PictureRequest::Chosen(_) | PictureRequest::Color(_) => self.open(compositor, Some(request), pointer),
+            PictureRequest::Chosen(_) | PictureRequest::Color(_) => self.open(compositor, Some(request), pointer, None),
         }
     }
 
@@ -195,13 +246,18 @@ impl Screenshots {
             return;
         };
         let area = question.chooser.area();
+        let screen = question.chooser.screen();
         self.shows_pointer = question.chooser.shows_pointer();
+        if question.chooser.is_video() {
+            self.video = video_wish(compositor, &question, self.shows_pointer);
+            return;
+        }
         let pointer = self.shows_pointer.then_some(question.pointer);
         self.purpose = Some(match question.request {
             Some(PictureRequest::Chosen(answer) | PictureRequest::Screen(answer)) => Purpose::ForProgram(area, answer),
             Some(PictureRequest::Color(_)) | None => Purpose::ForUser(area),
         });
-        take(compositor, MAIN_SCREEN, pointer);
+        take(compositor, screen.center(), pointer);
     }
 
     /// Uses the picture that was asked for, or refuses the program when there is none.
@@ -226,16 +282,19 @@ impl Screenshots {
         self.saver.result()
     }
 
-    pub fn paint(&mut self, screen: Size, shade: &Texture, painter: &mut Painter, scene: &mut Scene) {
+    /// Paints the question on one screen, of which the main one starts at zero.
+    pub fn paint(&mut self, screen: Rect, shade: &Texture, painter: &mut Painter, scene: &mut Scene) {
         if let Some(question) = &self.question {
-            if let Some(hint) = question.hint() {
-                self.question_picture.paint_hint(hint, screen, painter, scene);
+            let is_main = screen.origin() == Point::default();
+            if let Some(hint) = question.hint().filter(|_| is_main) {
+                self.question_picture.paint_hint(hint, screen.size(), painter, scene);
             }
             // Shaded colors would be hard to pick.
             if !question.is_for_color() {
-                self.question_picture.paint(&question.chooser, shade, painter, scene);
+                self.question_picture
+                    .paint(&question.chooser, screen, shade, painter, scene);
             }
-            scene.target(Rect::from_size(screen), Target::Surface);
+            scene.target(screen, Target::Surface);
         }
     }
 }

@@ -10,22 +10,25 @@ use pipewire::{
     properties::properties,
     spa::{
         self,
+        buffer::Data,
         param::{
             ParamType,
             format::{FormatProperties, MediaSubtype, MediaType},
             video::{VideoFormat, VideoInfoRaw},
         },
         pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value, object, property, serialize::PodSerializer},
-        utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Rectangle, SpaTypes},
+        utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Rectangle, SpaTypes},
     },
     stream::{Stream, StreamFlags, StreamRc, StreamState},
 };
+use rustix::time::{ClockId, clock_gettime};
 use tracing::{debug, warn};
 
 use super::frames::{Command, Exchange, Frames, SharedPicture};
 use crate::permission::Wake;
 
 const PIXEL_BYTES: u32 = 4;
+const NANOS_PER_SECOND: i64 = 1_000_000_000;
 const MAX_FRAMES_PER_SECOND: u32 = 30;
 /// How many pictures may be on their way at once.
 const BUFFERS: ChoiceEnum<i32> = ChoiceEnum::Range {
@@ -64,6 +67,7 @@ pub fn start(size_px: (u32, u32), wake: Wake, ended: impl FnOnce() + Send + 'sta
         ready: Some(ready),
         picture: SharedPicture::default(),
         has_news: false,
+        sent_count: 0,
         offered_px: size_px,
         agreed_px: None,
     };
@@ -98,6 +102,7 @@ struct Sending {
     picture: SharedPicture,
     /// Whether the picture was not sent yet.
     has_news: bool,
+    sent_count: u64,
     offered_px: (u32, u32),
     /// The picture size the watching program agreed to.
     agreed_px: Option<(u32, u32)>,
@@ -159,9 +164,81 @@ fn buffer_format((width, height): (u32, u32)) -> Result<Vec<u8>, Failure> {
     })
 }
 
-fn update(stream: &Stream, description: &[u8]) -> Result<(), Failure> {
-    let pod = Pod::from_bytes(description).ok_or("the format is not valid")?;
-    Ok(stream.update_params(&mut [pod])?)
+/// Describes the room for the time of each picture.
+fn header_format() -> Result<Vec<u8>, Failure> {
+    let entry = |key, value| Property {
+        key,
+        flags: PropertyFlags::empty(),
+        value,
+    };
+    let size = i32::try_from(size_of::<spa::sys::spa_meta_header>())?;
+    serialized(Object {
+        type_: SpaTypes::ObjectParamMeta.as_raw(),
+        id: ParamType::Meta.as_raw(),
+        properties: vec![
+            entry(spa::sys::SPA_PARAM_META_type, Value::Id(Id(spa::sys::SPA_META_Header))),
+            entry(spa::sys::SPA_PARAM_META_size, Value::Int(size)),
+        ],
+    })
+}
+
+fn update(stream: &Stream, descriptions: &[Vec<u8>]) -> Result<(), Failure> {
+    let pods = descriptions.iter().map(|description| Pod::from_bytes(description));
+    let mut pods = pods.collect::<Option<Vec<_>>>().ok_or("the format is not valid")?;
+    Ok(stream.update_params(&mut pods)?)
+}
+
+/// Notes when a picture was made, without which programs that record it cannot tell how long it lasts.
+#[expect(unsafe_code, reason = "the library can only read these notes")]
+fn note_time(buffer: *mut pw::sys::pw_buffer, number: u64) {
+    let now = clock_gettime(ClockId::Monotonic);
+    // SAFETY: PipeWire lends the buffer to this thread until it is queued, and the size of the note is checked.
+    unsafe {
+        let place = spa::sys::spa_buffer_find_meta_data(
+            (*buffer).buffer,
+            spa::sys::SPA_META_Header,
+            size_of::<spa::sys::spa_meta_header>(),
+        );
+        if let Some(header) = place.cast::<spa::sys::spa_meta_header>().as_mut() {
+            header.flags = 0;
+            header.offset = 0;
+            header.pts = now.tv_sec * NANOS_PER_SECOND + now.tv_nsec;
+            header.dts_offset = 0;
+            header.seq = number;
+        }
+    }
+}
+
+/// Memory for one picture, which goes to the watching program when this is dropped.
+struct LentBuffer<'a> {
+    stream: &'a Stream,
+    buffer: *mut pw::sys::pw_buffer,
+}
+
+impl<'a> LentBuffer<'a> {
+    #[expect(unsafe_code, reason = "the library hides the buffer that the time is noted in")]
+    fn take(stream: &'a Stream) -> Option<Self> {
+        // SAFETY: The stream is connected, and an empty result is checked.
+        let buffer = unsafe { stream.dequeue_raw_buffer() };
+        (!buffer.is_null()).then_some(Self { stream, buffer })
+    }
+
+    #[expect(unsafe_code, reason = "the library hides the buffer that the time is noted in")]
+    fn data(&mut self) -> Option<&mut Data> {
+        // SAFETY: The buffer stays valid until it is queued, and Data has the layout of the entries.
+        unsafe {
+            let inner = (*self.buffer).buffer.as_mut()?;
+            (inner.n_datas > 0).then(|| inner.datas.cast::<Data>().as_mut())?
+        }
+    }
+}
+
+impl Drop for LentBuffer<'_> {
+    #[expect(unsafe_code, reason = "the library hides the buffer that the time is noted in")]
+    fn drop(&mut self) {
+        // SAFETY: The buffer came from the same stream and is not used afterwards.
+        unsafe { self.stream.queue_raw_buffer(self.buffer) }
+    }
 }
 
 impl Sending {
@@ -184,7 +261,7 @@ impl Sending {
         video.parse(format)?;
         let size_px = (video.size().width, video.size().height);
         self.agreed_px = Some(size_px);
-        update(stream, &buffer_format(size_px)?)
+        update(stream, &[buffer_format(size_px)?, header_format()?])
     }
 
     /// Sends the newest picture if it was not sent and there is memory for it.
@@ -196,15 +273,15 @@ impl Sending {
         let size_px = self.picture.size_px;
         if size_px != self.offered_px {
             self.offered_px = size_px;
-            return update(stream, &picture_format(size_px)?);
+            return update(stream, &[picture_format(size_px)?]);
         }
         if self.agreed_px != Some(size_px) {
             return Ok(());
         }
-        let Some(mut buffer) = stream.dequeue_buffer() else {
+        let Some(mut buffer) = LentBuffer::take(stream) else {
             return Ok(());
         };
-        let data = buffer.datas_mut().first_mut().ok_or("the memory has no place")?;
+        let data = buffer.data().ok_or("the memory has no place")?;
         let pixels = &self.picture.pixels_rgba;
         let place = data.data().and_then(|memory| memory.get_mut(..pixels.len()));
         place.ok_or("the memory is too small")?.copy_from_slice(pixels);
@@ -212,6 +289,8 @@ impl Sending {
         *chunk.offset_mut() = 0;
         *chunk.size_mut() = u32::try_from(pixels.len())?;
         *chunk.stride_mut() = i32::try_from(size_px.0 * PIXEL_BYTES)?;
+        self.sent_count += 1;
+        note_time(buffer.buffer, self.sent_count);
         self.has_news = false;
         Ok(())
     }

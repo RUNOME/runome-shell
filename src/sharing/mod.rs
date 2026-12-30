@@ -6,7 +6,7 @@ mod chooser;
 mod frames;
 mod picture_portal;
 mod portal;
-mod stream;
+pub mod stream;
 
 use std::{
     collections::VecDeque,

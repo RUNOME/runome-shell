@@ -7,7 +7,7 @@ use std::{
 
 use rmutter::Texture;
 use rtk::Pixmap;
-use rtk::{Color, Rect, Size, icons::load_bitmap};
+use rtk::{Canvas, Color, Rect, Size, icons::load_bitmap};
 
 use crate::painter::{Cached, Look, Painter};
 
@@ -20,11 +20,11 @@ pub struct Background {
     picture: Option<Pixmap>,
     file: Option<PathBuf>,
     square: Cached<(Look, Size)>,
-    /// The picture on each of the other screens, by where they start.
-    elsewhere: HashMap<(i32, i32), Cached<(Look, Size)>>,
+    /// The pictures on the other screens, by where they start and whether their corners are round.
+    elsewhere: HashMap<(i32, i32, bool), Cached<(Look, Size)>>,
     rounded: Cached<(Look, Size)>,
-    backdrop: Cached<Look>,
-    shade: Cached<Look>,
+    backdrop: Texture,
+    shade: Texture,
 }
 
 /// Returns the rectangle a picture needs to cover an area without being stretched.
@@ -45,8 +45,8 @@ impl Background {
             square: Cached::default(),
             elsewhere: HashMap::new(),
             rounded: Cached::default(),
-            backdrop: Cached::default(),
-            shade: Cached::default(),
+            backdrop: plain(OVERVIEW_COLOR),
+            shade: plain(Color::BLACK),
         }
     }
 
@@ -68,21 +68,24 @@ impl Background {
     }
 
     /// Returns the picture for a screen without the panel.
-    pub fn wallpaper_elsewhere(&mut self, start: (i32, i32), screen: Size, painter: &Painter) -> Texture {
+    pub fn wallpaper_elsewhere(&mut self, screen: Rect, has_round_corners: bool, painter: &Painter) -> Texture {
         let picture = self.picture.as_ref();
+        let radius = if has_round_corners { WORKSPACE_RADIUS } else { 0.0 };
         self.elsewhere
-            .entry(start)
+            .entry((screen.x as i32, screen.y as i32, has_round_corners))
             .or_default()
-            .get((painter.look, screen), |_| draw(picture, screen, 0.0, painter))
+            .get((painter.look, screen.size()), |_| {
+                draw(picture, screen.size(), radius, painter)
+            })
     }
 
-    pub fn backdrop(&mut self, painter: &Painter) -> Texture {
-        self.backdrop.get(painter.look, |_| plain(OVERVIEW_COLOR, painter))
+    pub fn backdrop(&self) -> Texture {
+        self.backdrop.clone()
     }
 
     /// Returns what darkens everything behind a question.
-    pub fn shade(&mut self, painter: &Painter) -> Texture {
-        self.shade.get(painter.look, |_| plain(Color::BLACK, painter))
+    pub fn shade(&self) -> Texture {
+        self.shade.clone()
     }
 }
 
@@ -100,9 +103,9 @@ fn draw(picture: Option<&Pixmap>, screen: Size, radius: f32, painter: &Painter) 
 }
 
 /// Draws a small picture of one color, to be stretched over an area.
-fn plain(color: Color, painter: &Painter) -> Texture {
+fn plain(color: Color) -> Texture {
     let size = Size::new(1.0, 1.0);
-    let mut canvas = painter.canvas(size);
+    let mut canvas = Canvas::new(size, 1.0);
     canvas.fill(Rect::from_size(size), color);
     Texture::new(&canvas)
 }

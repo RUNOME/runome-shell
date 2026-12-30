@@ -51,6 +51,11 @@ pub enum MenuCommand {
     OpenSettings,
     OpenSettingsPage(SettingsPage),
     OpenTerminal,
+    OpenFolder(usize),
+    RenameFolder(usize),
+    /// Gives the applications of a folder their own places again.
+    DissolveFolder(usize),
+    LeaveFolder(usize),
 }
 
 const SCREEN_LABELS: [(&str, Direction); 4] = [
@@ -124,8 +129,9 @@ fn kept_between(start: f32, length: f32, room: f32) -> f32 {
 }
 
 /// Returns where a menu goes so that it is on the screen and does not cover what it belongs to.
-fn place(anchor: Anchor, size: Size, screen: Size) -> Rect {
+fn place(anchor: Anchor, size: Size, screen: Rect) -> Rect {
     const GAP: f32 = 8.0;
+    let anchor = anchor.translated(-screen.x, -screen.y);
     let (x, y) = match anchor {
         Anchor::Pointer(at) => {
             let is_low = at.y + size.height + SCREEN_MARGIN > screen.height;
@@ -145,6 +151,16 @@ fn place(anchor: Anchor, size: Size, screen: Size) -> Rect {
         size.width,
         size.height,
     )
+    .translated(screen.x, screen.y)
+}
+
+impl Anchor {
+    fn translated(self, x: f32, y: f32) -> Self {
+        match self {
+            Anchor::Pointer(at) => Anchor::Pointer(Point::new(at.x + x, at.y + y)),
+            Anchor::Beside(tile, edge) => Anchor::Beside(tile.translated(x, y), edge),
+        }
+    }
 }
 
 impl ContextMenu {
@@ -259,6 +275,26 @@ impl ContextMenu {
         Self::new(joined(groups), Anchor::Pointer(position))
     }
 
+    /// The menu of a folder in the grid.
+    pub fn for_folder(folder: usize, position: Point) -> Self {
+        let groups = [
+            vec![
+                Row::entry("Open", MenuCommand::OpenFolder(folder)),
+                Row::entry("Rename…", MenuCommand::RenameFolder(folder)),
+            ],
+            vec![Row::entry("Remove Folder", MenuCommand::DissolveFolder(folder))],
+        ];
+        Self::new(joined(groups), Anchor::Pointer(position))
+    }
+
+    /// Adds the way out of a folder to the menu of an application.
+    pub fn with_way_out(mut self, app: usize) -> Self {
+        self.rows.push(Row::Line);
+        self.rows
+            .push(Row::entry("Remove from Folder", MenuCommand::LeaveFolder(app)));
+        self
+    }
+
     /// The menu of the dock itself.
     pub fn for_dock(anchor: Anchor) -> Self {
         let settings = MenuCommand::OpenSettingsPage(SettingsPage::Dock);
@@ -330,7 +366,15 @@ impl ContextMenu {
             .collect()
     }
 
-    pub fn paint(&mut self, screen: Size, hovered: Option<Target>, painter: &mut Painter, scene: &mut Scene) {
+    /// Returns whether the menu belongs to a screen.
+    pub fn is_on(&self, screen: Rect) -> bool {
+        screen.contains(match self.anchor {
+            Anchor::Pointer(at) => at,
+            Anchor::Beside(tile, _) => tile.center(),
+        })
+    }
+
+    pub fn paint(&mut self, screen: Rect, hovered: Option<Target>, painter: &mut Painter, scene: &mut Scene) {
         let size = match self.size {
             Some(size) => size,
             None => *self.size.insert(self.measure(painter)),
@@ -397,7 +441,7 @@ fn draw(rows: &[Row], places: &[Rect], selected: Option<usize>, size: Size, pain
 mod tests {
     use super::*;
 
-    const SCREEN: Size = Size::new(1000.0, 800.0);
+    const SCREEN: Rect = Rect::new(0.0, 0.0, 1000.0, 800.0);
     const MENU: Size = Size::new(200.0, 150.0);
 
     #[test]

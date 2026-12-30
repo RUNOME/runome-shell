@@ -1,7 +1,7 @@
 //! Collects what is on the screen and what reacts to the pointer there.
 
 use rmutter::{Actor, Texture, WindowId};
-use rtk::Rect;
+use rtk::{Point, Rect};
 
 use crate::targets::{Target, Targets};
 
@@ -19,6 +19,16 @@ impl Scene {
 
     pub fn window(&mut self, id: WindowId, rect: Rect) {
         self.actors.push(Actor::Window { id, rect, opacity: 1.0 });
+    }
+
+    /// Moves everything, such as to where another screen starts.
+    pub fn moved(mut self, by: Point) -> Self {
+        for actor in &mut self.actors {
+            let (Actor::Texture { rect, .. } | Actor::Window { rect, .. }) = actor;
+            *rect = rect.translated(by.x, by.y);
+        }
+        self.targets = self.targets.moved(by);
+        self
     }
 
     /// Puts another scene behind this one.

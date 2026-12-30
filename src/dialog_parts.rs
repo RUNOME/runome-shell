@@ -15,7 +15,7 @@ pub const TITLE_HEIGHT: f32 = 32.0;
 pub const BUTTON_HEIGHT: f32 = 44.0;
 pub const BUTTON_SPACING: f32 = 12.0;
 const TITLE_TEXT_SCALE: f32 = 1.3;
-const SHADE_OPACITY: f32 = 0.5;
+pub const SHADE_OPACITY: f32 = 0.5;
 
 /// Returns the button under the pointer when it belongs to a dialog.
 pub fn hovered_button(hovered: Option<Target>) -> Option<Target> {

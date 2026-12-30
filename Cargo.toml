@@ -18,7 +18,7 @@ rlibadwaita = { path = "../rlibadwaita" }
 rmutter = { path = "../rmutter" }
 runome-settings-daemon = { path = "../runome-settings-daemon", features = ["client"] }
 rtk = { path = "../rtk" }
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "time"] }
 serde = { version = "1", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }

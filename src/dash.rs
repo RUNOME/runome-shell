@@ -9,7 +9,7 @@ use runome_settings_daemon::{Settings, settings::DockPlace};
 
 use crate::{
     background::OVERVIEW_COLOR,
-    layout::{PANEL_HEIGHT, to_rect},
+    layout::to_rect,
     overview::SETTINGS_APP,
     painter::{Cached, Look, Painter},
     scene::Scene,
@@ -67,6 +67,8 @@ pub struct DashStyle {
     radius: f32,
     /// Whether the bar fills its side of the screen.
     is_full_length: bool,
+    /// Whether every screen has the bar, and not only the main one.
+    pub is_on_all_screens: bool,
 }
 
 impl DashStyle {
@@ -79,6 +81,7 @@ impl DashStyle {
         margin: 12.0,
         radius: 28.0,
         is_full_length: false,
+        is_on_all_screens: false,
     };
 
     pub fn new(settings: &Settings) -> Self {
@@ -110,6 +113,7 @@ impl DashStyle {
             margin,
             radius,
             is_full_length,
+            is_on_all_screens: settings.is_dock_on_all_screens,
         }
     }
 
@@ -160,13 +164,9 @@ struct DashLayout {
 
 impl DashLayout {
     /// Fits the tiles into the part of the screen that is free, smaller when there are many.
-    fn new(style: &DashStyle, room: Size, app_count: usize, separator: Option<usize>) -> Self {
+    fn new(style: &DashStyle, (room, top): (Size, f32), app_count: usize, separator: Option<usize>) -> Self {
         let is_vertical = style.is_vertical();
-        let side = if is_vertical {
-            room.height - PANEL_HEIGHT
-        } else {
-            room.width
-        };
+        let side = if is_vertical { room.height - top } else { room.width };
         let longest = side - style.margin * 2.0;
         let separator_length = if separator.is_some() { SEPARATOR_LENGTH } else { 0.0 };
         let extra = separator_length + END_PADDING * 2.0;
@@ -181,10 +181,10 @@ impl DashLayout {
         };
         let start = (side - length) / 2.0;
         let bar = match style.edge {
-            Edge::Left => Rect::new(style.margin, PANEL_HEIGHT + start, style.thickness, length),
+            Edge::Left => Rect::new(style.margin, top + start, style.thickness, length),
             Edge::Right => {
                 let x = room.width - style.margin - style.thickness;
-                Rect::new(x, PANEL_HEIGHT + start, style.thickness, length)
+                Rect::new(x, top + start, style.thickness, length)
             }
             Edge::Bottom => {
                 let y = room.height - style.margin - style.thickness;
@@ -248,8 +248,12 @@ pub struct DashContext<'a> {
     pub apps: &'a AppSystem,
     pub hovered: Option<Target>,
     pub now: Instant,
+    /// Where the screen starts.
+    pub corner: Point,
     /// The part of the screen that no keyboard covers.
     pub room: Size,
+    /// How much of the upper edge the panel takes.
+    pub top: f32,
     /// How far the overview is open, from 0 to 1.
     pub openness: f32,
     pub is_grid_open: bool,
@@ -286,6 +290,12 @@ impl Dash {
 
     pub fn style(&self) -> DashStyle {
         self.style
+    }
+
+    /// Takes over what the user chose for the bar of another screen.
+    pub fn follow(&mut self, other: &Dash) {
+        self.style = other.style;
+        self.own_pins.clone_from(&other.own_pins);
     }
 
     pub fn set_style(&mut self, style: DashStyle) {
@@ -339,7 +349,8 @@ impl Dash {
             Presence::InOverview => context.openness,
             Presence::Always => 1.0,
             Presence::AutoHidden => {
-                let is_wanted = self.is_called || !is_covered(bar, context.compositor);
+                let is_wanted = self.is_called
+                    || !is_covered(bar.translated(context.corner.x, context.corner.y), context.compositor);
                 self.reveal.animate_to(if is_wanted { 1.0 } else { 0.0 }, context.now);
                 self.reveal.value(context.now).max(context.openness)
             }
@@ -347,9 +358,16 @@ impl Dash {
     }
 
     pub fn paint(&mut self, context: &DashContext, painter: &mut Painter, scene: &mut Scene) {
+        let mut own = Scene::default();
+        self.paint_here(context, painter, &mut own);
+        scene.append(own.moved(context.corner));
+    }
+
+    /// Paints the bar as if its screen were the only one.
+    fn paint_here(&mut self, context: &DashContext, painter: &mut Painter, scene: &mut Scene) {
         let style = self.style;
         let (items, separator) = dash_items(context, &self.pinned(context.apps));
-        let layout = DashLayout::new(&style, context.room, items.len(), separator);
+        let layout = DashLayout::new(&style, (context.room, context.top), items.len(), separator);
         let share = self.visible_share(layout.bar, context);
         if share <= 0.0 {
             self.shown = None;
@@ -561,6 +579,7 @@ fn draw_grid_symbol(canvas: &mut Canvas, center: Point, icon: f32, color: Color)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::PANEL_HEIGHT;
 
     const SCREEN: Size = Size::new(1600.0, 1000.0);
 
@@ -578,7 +597,7 @@ mod tests {
 
     #[test]
     fn tiles_leave_room_for_the_separator() {
-        let layout = DashLayout::new(&DashStyle::IN_OVERVIEW, SCREEN, 3, Some(2));
+        let layout = DashLayout::new(&DashStyle::IN_OVERVIEW, (SCREEN, PANEL_HEIGHT), 3, Some(2));
         assert_eq!(layout.tiles.len(), 4);
         assert_eq!(layout.tiles[1].right(), layout.tiles[2].x - SEPARATOR_LENGTH);
         assert_eq!(layout.tiles[2].right(), layout.tiles[3].x);
@@ -595,7 +614,7 @@ mod tests {
         ] {
             for is_full_length in [false, true] {
                 let style = style(place, is_full_length);
-                let bar = DashLayout::new(&style, SCREEN, 6, None).bar;
+                let bar = DashLayout::new(&style, (SCREEN, PANEL_HEIGHT), 6, None).bar;
                 let free = style.free_area(SCREEN);
                 assert!(is_inside(bar, desktop), "{place:?} {bar:?}");
                 let is_apart = bar.right() <= free.x || bar.x >= free.right() || bar.y >= free.bottom();
@@ -607,7 +626,7 @@ mod tests {
     #[test]
     fn many_applications_still_fit() {
         for place in [DockPlace::Left, DockPlace::Bottom] {
-            let layout = DashLayout::new(&style(place, false), SCREEN, 30, Some(6));
+            let layout = DashLayout::new(&style(place, false), (SCREEN, PANEL_HEIGHT), 30, Some(6));
             let whole = Rect::from_size(layout.bar.size());
             assert!(is_inside(layout.bar, Rect::from_size(SCREEN)));
             assert!(layout.tiles.iter().all(|tile| is_inside(*tile, whole)));
@@ -616,7 +635,7 @@ mod tests {
 
     #[test]
     fn a_full_bar_fills_its_side_with_the_button_at_the_end() {
-        let layout = DashLayout::new(&style(DockPlace::Left, true), SCREEN, 3, None);
+        let layout = DashLayout::new(&style(DockPlace::Left, true), (SCREEN, PANEL_HEIGHT), 3, None);
         assert_eq!(layout.bar.height, SCREEN.height - PANEL_HEIGHT);
         let button = layout.tiles.last().expect("there is always a button");
         assert_eq!(button.bottom(), layout.bar.height - END_PADDING);

@@ -53,6 +53,8 @@ pub struct PanelContent {
     pub notice: Notice,
     /// Whether another program sees the screen.
     pub is_shared: bool,
+    /// How long the video is that is being recorded.
+    pub recording: Option<String>,
     /// Whether the keyboard on the screen is open, or nothing when it has no button.
     pub keyboard: Option<bool>,
 }
@@ -64,6 +66,8 @@ pub struct PanelLayout {
     pub system: Rect,
     /// The sign that the screen is shared.
     pub sharing: Option<Rect>,
+    /// The sign that a video is recorded.
+    pub recording: Option<Rect>,
     pub keyboard: Option<Rect>,
 }
 
@@ -99,20 +103,24 @@ fn layout(content: &PanelContent, painter: &mut Painter) -> PanelLayout {
     let button = |x: f32, inner: f32| Rect::new(x, 0.0, inner + BUTTON_PADDING * 2.0, PANEL_HEIGHT);
     let system_width = system + BUTTON_PADDING * 2.0;
     let system = button(content.width - EDGE_MARGIN - system_width, system);
-    let sign_width = SYMBOL_SIZE + BUTTON_PADDING * 2.0;
     let mut sign_x = system.x;
-    let mut sign = |is_shown: bool| {
-        is_shown.then(|| {
-            sign_x -= SIGN_SPACING + sign_width;
-            button(sign_x, SYMBOL_SIZE)
+    let mut sign = |inner: Option<f32>| {
+        inner.map(|inner| {
+            sign_x -= SIGN_SPACING + inner + BUTTON_PADDING * 2.0;
+            button(sign_x, inner)
         })
     };
+    let recording = content.recording.as_ref().map(|length| {
+        let width = painter.text.measure(length, clock_style()).width.ceil();
+        width + SYMBOL_SPACING + SYMBOL_SIZE
+    });
     PanelLayout {
         activities: button(EDGE_MARGIN, dots),
         clock: button((content.width - clock) / 2.0 - BUTTON_PADDING, clock),
         system,
-        sharing: sign(content.is_shared),
-        keyboard: sign(content.keyboard.is_some()),
+        recording: sign(recording),
+        sharing: sign(content.is_shared.then_some(SYMBOL_SIZE)),
+        keyboard: sign(content.keyboard.map(|_| SYMBOL_SIZE)),
     }
 }
 
@@ -143,7 +151,18 @@ fn draw(content: &PanelContent, places: &PanelLayout, painter: &mut Painter) -> 
         canvas.fill_rounded(shape, shape.height / 2.0, color);
     }
     if let Some(sign) = places.sharing {
-        draw_sharing_sign(&mut canvas, sign, content.hovered == Some(Target::StopSharing), painter);
+        let is_hovered = content.hovered == Some(Target::StopSharing);
+        draw_sign(&mut canvas, (sign, ""), "screen-shared-symbolic", is_hovered, painter);
+    }
+    if let Some((sign, length)) = places.recording.zip(content.recording.as_deref()) {
+        let is_hovered = content.hovered == Some(Target::StopRecording);
+        draw_sign(
+            &mut canvas,
+            (sign, length),
+            "media-playback-stop-symbolic",
+            is_hovered,
+            painter,
+        );
     }
     if let Some(sign) = places.keyboard {
         let shape = Rect::new(sign.x, BUTTON_MARGIN, sign.width, sign.height - BUTTON_MARGIN * 2.0);
@@ -172,8 +191,8 @@ fn draw(content: &PanelContent, places: &PanelLayout, painter: &mut Painter) -> 
     Texture::new(&canvas)
 }
 
-/// Draws the sign that another program sees the screen, which has to stand out.
-fn draw_sharing_sign(canvas: &mut Canvas, rect: Rect, is_hovered: bool, painter: &mut Painter) {
+/// Draws a sign that has to stand out, with a symbol after its text.
+fn draw_sign(canvas: &mut Canvas, (rect, text): (Rect, &str), symbol: &str, is_hovered: bool, painter: &mut Painter) {
     let palette = painter.dark_palette();
     let shape = Rect::new(rect.x, BUTTON_MARGIN, rect.width, rect.height - BUTTON_MARGIN * 2.0);
     let color = if is_hovered {
@@ -182,8 +201,16 @@ fn draw_sharing_sign(canvas: &mut Canvas, rect: Rect, is_hovered: bool, painter:
         palette.accent
     };
     canvas.fill_rounded(shape, shape.height / 2.0, color);
-    let symbol = Rect::centered_at(rect.center(), Size::new(SYMBOL_SIZE, SYMBOL_SIZE));
-    painter.symbol(canvas, "screen-shared-symbolic", symbol, palette.accent_text);
+    let x = rect.x + BUTTON_PADDING;
+    let text_place = Rect::new(x, rect.y, rect.width - BUTTON_PADDING * 2.0, rect.height);
+    let style = TextStyle {
+        color: palette.accent_text,
+        ..clock_style()
+    };
+    painter.text.draw(canvas, text, text_place, style);
+    let symbol_x = rect.right() - BUTTON_PADDING - SYMBOL_SIZE;
+    let symbol_place = Rect::new(symbol_x, (PANEL_HEIGHT - SYMBOL_SIZE) / 2.0, SYMBOL_SIZE, SYMBOL_SIZE);
+    painter.symbol(canvas, symbol, symbol_place, palette.accent_text);
 }
 
 /// Draws a sign in the free space right of the time.
@@ -228,6 +255,9 @@ impl Panel {
         scene.target(places.system, Target::SystemMenu);
         if let Some(sign) = places.sharing {
             scene.target(sign, Target::StopSharing);
+        }
+        if let Some(sign) = places.recording {
+            scene.target(sign, Target::StopRecording);
         }
         if let Some(sign) = places.keyboard {
             scene.target(sign, Target::ScreenKeyboard);

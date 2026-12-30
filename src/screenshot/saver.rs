@@ -1,7 +1,7 @@
 //! Saves pictures of the screen and reads colors from them.
 
 use std::{
-    env, fs, io,
+    fs, io,
     path::PathBuf,
     sync::{
         Arc,
@@ -16,13 +16,16 @@ use rmutter::{Picture, Waker};
 use rtk::{Pixmap, Point, Rect, icons::encode_png, uri::file_uri};
 use tracing::{error, info};
 
-use crate::notifications::{Notification, Urgency};
+use crate::{
+    notifications::{Action, DEFAULT_ACTION, Notification, Urgency},
+    recording::{free_name, user_folder},
+};
 
 /// The longest side of the picture in the message.
 const PREVIEW_PX: u32 = 96;
 const PIXEL_BYTES: usize = 4;
 /// A number no program gets, so a new message replaces the last one.
-const NOTIFICATION_ID: u32 = u32::MAX;
+pub const NOTIFICATION_ID: u32 = u32::MAX;
 
 /// A picture that was saved.
 pub struct Saved {
@@ -69,25 +72,6 @@ fn cut(picture: Picture, area: Option<Rect>) -> Picture {
     }
 }
 
-/// Returns the folder the user keeps pictures in.
-fn pictures_folder() -> io::Result<PathBuf> {
-    let home = env::var_os("HOME").ok_or_else(|| io::Error::other("the home folder is not known"))?;
-    let home = PathBuf::from(home);
-    let config = env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
-    let folders = fs::read_to_string(config.join("user-dirs.dirs")).unwrap_or_default();
-    let named = folders
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("XDG_PICTURES_DIR="));
-    let named = named.map(|name| name.trim_matches('"'));
-    Ok(match named {
-        Some(name) => match name.strip_prefix("$HOME/") {
-            Some(inside) => home.join(inside),
-            None => PathBuf::from(name),
-        },
-        None => home.join("Pictures"),
-    })
-}
-
 fn save(picture: Picture, area: Option<Rect>) -> io::Result<Saved> {
     let mut picture = cut(picture, area);
     // The desktop has nothing behind it, so no part of the picture is see-through.
@@ -95,16 +79,10 @@ fn save(picture: Picture, area: Option<Rect>) -> io::Result<Saved> {
         *opacity = u8::MAX;
     }
     let png = encode_png(&picture.pixels_rgba, picture.width_px, picture.height_px).map_err(io::Error::other)?;
-    let folder = pictures_folder()?.join("Screenshots");
+    let folder = user_folder("XDG_PICTURES_DIR", "Pictures")?.join("Screenshots");
     fs::create_dir_all(&folder)?;
     let name = ZonedDateTime::now().strftime("Screenshot From %Y-%m-%d %H-%M-%S");
-    let file = (1..)
-        .map(|number| match number {
-            1 => folder.join(format!("{name}.png")),
-            _ => folder.join(format!("{name} ({number}).png")),
-        })
-        .find(|file| !file.exists())
-        .ok_or_else(|| io::Error::other("there is no free name"))?;
+    let file = free_name(&folder, &name.to_string(), "png")?;
     fs::write(&file, &png)?;
     let preview = rtk::icons::load_thumbnail(&file, PREVIEW_PX);
     Ok(Saved {
@@ -176,8 +154,13 @@ pub fn color_at(picture: &Picture, position: Point) -> Option<ColorParts> {
 
 /// Returns the message that tells the user where the picture is.
 pub fn notification(result: &mut io::Result<Saved>) -> Notification {
+    let mut actions = Vec::new();
     let (title, body, image) = match result {
         Ok(saved) => {
+            actions.push(Action {
+                key: DEFAULT_ACTION.to_owned(),
+                label: String::new(),
+            });
             let name = saved
                 .file
                 .file_name()
@@ -200,7 +183,7 @@ pub fn notification(result: &mut io::Result<Saved>) -> Notification {
         image: image.map(Arc::new),
         title: title.to_owned(),
         body,
-        actions: Vec::new(),
+        actions,
         urgency: Urgency::Normal,
         is_transient: false,
         is_resident: false,

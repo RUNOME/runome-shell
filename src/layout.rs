@@ -86,17 +86,22 @@ impl OverviewLayout {
         };
         rect.translated(offset * (rect.width + WORKSPACE_SPACING), 0.0)
     }
+}
 
-    /// Moves a rectangle on the desktop onto the picture of its workspace.
-    pub fn on_workspace(&self, rect: Rect, workspace: Rect) -> Rect {
-        let factor = workspace.width / self.screen.width;
-        Rect::new(
-            workspace.x + rect.x * factor,
-            workspace.y + rect.y * factor,
-            rect.width * factor,
-            rect.height * factor,
-        )
-    }
+/// Moves a rectangle on a screen onto a smaller picture of that screen.
+pub fn on_picture(rect: Rect, screen: Rect, picture: Rect) -> Rect {
+    let factor = picture.width / screen.width;
+    Rect::new(
+        picture.x + (rect.x - screen.x) * factor,
+        picture.y + (rect.y - screen.y) * factor,
+        rect.width * factor,
+        rect.height * factor,
+    )
+}
+
+/// Returns where a screen without the panel shows its windows while the overview is open.
+pub fn picture_elsewhere(screen: Rect, free: Rect) -> Rect {
+    fitted(screen.size(), free.inset(GAP * 2.0)).translated(screen.x, screen.y)
 }
 
 /// Columns, rows and tile size of the application grid.
@@ -178,6 +183,15 @@ mod tests {
             assert!(small.y >= layout.search.bottom() && small.bottom() <= layout.grid.y);
             assert!(layout.grid.bottom() <= free.bottom());
         }
+    }
+
+    #[test]
+    fn windows_of_another_screen_stay_on_it() {
+        let screen = Rect::new(SCREEN.width, 0.0, 1280.0, 800.0);
+        let picture = picture_elsewhere(screen, DashStyle::IN_OVERVIEW.free_area(screen.size()));
+        let window = Rect::new(screen.x, 0.0, screen.width, screen.height);
+        assert_eq!(on_picture(window, screen, picture), picture);
+        assert!(picture.x > screen.x && picture.right() < screen.right());
     }
 
     #[test]

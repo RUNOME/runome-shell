@@ -113,6 +113,37 @@ impl Painter {
 
     /// Draws an application icon with its name below, as shown in the grid and the results.
     pub fn app_tile(&mut self, name: &str, icon: &str, size: Size, is_highlighted: bool) -> Texture {
+        self.tile(name, size, is_highlighted, |painter, canvas, place| {
+            painter.icon(canvas, &[icon, "application-x-executable"], place);
+        })
+    }
+
+    /// Draws a folder of applications with small pictures of the first ones.
+    pub fn folder_tile(&mut self, name: &str, icons: &[&str], size: Size, is_highlighted: bool) -> Texture {
+        const RADIUS: f32 = 20.0;
+        const MARGIN: f32 = 8.0;
+        const ICON_SIZE: f32 = 28.0;
+        const COLUMNS: usize = 2;
+        self.tile(name, size, is_highlighted, |painter, canvas, place| {
+            canvas.fill_rounded(place, RADIUS, painter.dark_palette().control_hover);
+            let inside = place.inset(MARGIN);
+            let cell = inside.width / COLUMNS as f32;
+            for (number, icon) in icons.iter().take(COLUMNS * COLUMNS).enumerate() {
+                let (column, row) = ((number % COLUMNS) as f32, (number / COLUMNS) as f32);
+                let center = Point::new(inside.x + (column + 0.5) * cell, inside.y + (row + 0.5) * cell);
+                let place = Rect::centered_at(center, Size::new(ICON_SIZE, ICON_SIZE));
+                painter.icon(canvas, &[icon, "application-x-executable"], place);
+            }
+        })
+    }
+
+    fn tile(
+        &mut self,
+        name: &str,
+        size: Size,
+        is_highlighted: bool,
+        draw_icon: impl FnOnce(&mut Self, &mut Canvas, Rect),
+    ) -> Texture {
         const ICON_SIZE: f32 = 80.0;
         const TOP_PADDING: f32 = 10.0;
         const RADIUS: f32 = 16.0;
@@ -124,7 +155,7 @@ impl Painter {
         }
         let icon_center = Point::new(size.width / 2.0, TOP_PADDING + ICON_SIZE / 2.0);
         let icon_rect = Rect::centered_at(icon_center, Size::new(ICON_SIZE, ICON_SIZE));
-        self.icon(&mut canvas, &[icon, "application-x-executable"], icon_rect);
+        draw_icon(self, &mut canvas, icon_rect);
         let name_rect = Rect::new(
             NAME_MARGIN,
             icon_rect.bottom(),

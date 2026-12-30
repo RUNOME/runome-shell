@@ -77,6 +77,8 @@ pub enum Target {
     ShareMemory,
     /// The sign on the panel that the screen is shared, which ends that.
     StopSharing,
+    /// The sign on the panel that a video is recorded, which finishes it.
+    StopRecording,
     /// The button on the panel that shows or hides the keyboard on the screen.
     ScreenKeyboard,
     Search,
@@ -91,6 +93,12 @@ pub enum Target {
     /// An application in the grid or the search results.
     App(usize),
     GridPage(usize),
+    /// A folder in the grid of applications.
+    Folder(usize),
+    FolderName,
+    FolderPage(usize),
+    /// Everything around an open folder.
+    CloseFolder,
     /// An account on the login screen, or the place after the last for other names.
     GreeterAccount(usize),
     GreeterBack,
@@ -139,6 +147,14 @@ pub struct Targets {
 }
 
 impl Targets {
+    /// Moves every part.
+    pub fn moved(mut self, by: Point) -> Self {
+        for (rect, _) in &mut self.areas {
+            *rect = rect.translated(by.x, by.y);
+        }
+        self
+    }
+
     /// Puts other parts behind the ones here.
     pub fn append(&mut self, mut other: Targets) {
         self.areas.append(&mut other.areas);
