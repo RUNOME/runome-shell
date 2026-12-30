@@ -1,6 +1,8 @@
 //! The RUNOME desktop shell.
 
 mod background;
+mod context_menu;
+mod dash;
 mod devices;
 mod dialog_parts;
 mod end_dialog;
@@ -16,6 +18,7 @@ mod painter;
 mod panel;
 mod permission;
 mod prompt;
+mod run_dialog;
 mod scene;
 mod screen_keyboard;
 mod screenshot;

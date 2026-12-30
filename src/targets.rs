@@ -17,6 +17,9 @@ pub enum SliderKind {
 pub enum SettingsPage {
     Wireless,
     Bluetooth,
+    Appearance,
+    Displays,
+    Dock,
 }
 
 impl SettingsPage {
@@ -25,6 +28,9 @@ impl SettingsPage {
         match self {
             SettingsPage::Wireless => "wifi",
             SettingsPage::Bluetooth => "bluetooth",
+            SettingsPage::Appearance => "appearance",
+            SettingsPage::Displays => "displays",
+            SettingsPage::Dock => "dock",
         }
     }
 }
@@ -77,6 +83,8 @@ pub enum Target {
     /// An application in the dash, which goes to its open window first.
     DashApp(usize),
     ShowApps,
+    /// An entry of the menu of a right click, counted from the top.
+    MenuEntry(usize),
     /// An application in the grid or the search results.
     App(usize),
     GridPage(usize),

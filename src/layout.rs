@@ -2,11 +2,12 @@
 
 use rtk::{Point, Rect, Size};
 
+use crate::dash::DashStyle;
+
 pub const PANEL_HEIGHT: f32 = 32.0;
 const EDGE_MARGIN: f32 = 12.0;
 const GAP: f32 = 24.0;
 const SEARCH_SIZE: Size = Size::new(320.0, 40.0);
-const DASH_HEIGHT: f32 = 88.0;
 /// Share of the width a workspace may take, so its neighbors stay in sight.
 const WORKSPACE_WIDTH_SHARE: f32 = 0.86;
 /// Share of the screen height a workspace takes above the application grid.
@@ -24,7 +25,6 @@ pub mod stage {
 pub struct OverviewLayout {
     pub screen: Rect,
     pub search: Rect,
-    pub dash: Rect,
     /// Space for search results.
     pub results: Rect,
     pub grid: Rect,
@@ -49,23 +49,29 @@ fn fitted(screen: Size, area: Rect) -> Rect {
 }
 
 impl OverviewLayout {
-    pub fn new(size: Size) -> Self {
+    pub fn new(size: Size, dash: &DashStyle) -> Self {
         let screen = Rect::from_size(size);
-        let search_center = Point::new(size.width / 2.0, PANEL_HEIGHT + EDGE_MARGIN + SEARCH_SIZE.height / 2.0);
+        let free = dash.free_area(size);
+        // A dash at the side leaves the lower edge of the screen to the windows.
+        let bottom = free.bottom().min(size.height - EDGE_MARGIN);
+        let search_center = Point::new(free.center().x, PANEL_HEIGHT + EDGE_MARGIN + SEARCH_SIZE.height / 2.0);
         let search = Rect::centered_at(search_center, SEARCH_SIZE);
-        let dash = Rect::new(0.0, size.height - EDGE_MARGIN - DASH_HEIGHT, size.width, DASH_HEIGHT);
         let top = search.bottom() + GAP;
-        let middle = Rect::new(0.0, top, size.width, (dash.y - GAP - top).max(1.0));
-        let side_room = size.width * (1.0 - WORKSPACE_WIDTH_SHARE) / 2.0;
-        let large_area = Rect::new(side_room, middle.y, size.width - side_room * 2.0, middle.height);
-        let small_area = Rect::new(0.0, top, size.width, size.height * SMALL_WORKSPACE_SHARE);
+        let middle = Rect::new(free.x, top, free.width, (bottom - GAP - top).max(1.0));
+        let side_room = free.width * (1.0 - WORKSPACE_WIDTH_SHARE) / 2.0;
+        let large_area = Rect::new(
+            free.x + side_room,
+            middle.y,
+            free.width - side_room * 2.0,
+            middle.height,
+        );
+        let small_area = Rect::new(free.x, top, free.width, size.height * SMALL_WORKSPACE_SHARE);
         let grid_top = small_area.bottom() + GAP;
         Self {
             screen,
             search,
-            dash,
             results: middle,
-            grid: Rect::new(0.0, grid_top, size.width, (dash.y - EDGE_MARGIN - grid_top).max(1.0)),
+            grid: Rect::new(free.x, grid_top, free.width, (bottom - EDGE_MARGIN - grid_top).max(1.0)),
             large: fitted(size, large_area),
             small: fitted(size, small_area),
         }
@@ -157,25 +163,26 @@ mod tests {
 
     #[test]
     fn a_closed_overview_fills_the_screen() {
-        let layout = OverviewLayout::new(SCREEN);
+        let layout = OverviewLayout::new(SCREEN, &DashStyle::IN_OVERVIEW);
         assert_eq!(layout.workspace(0.0, stage::DESKTOP), layout.screen);
     }
 
     #[test]
     fn parts_do_not_overlap() {
         for size in [SCREEN, Size::new(1280.0, 720.0), Size::new(1024.0, 600.0)] {
-            let layout = OverviewLayout::new(size);
+            let layout = OverviewLayout::new(size, &DashStyle::IN_OVERVIEW);
+            let free = DashStyle::IN_OVERVIEW.free_area(size);
             let windows = layout.workspace(0.0, stage::WINDOWS);
             let small = layout.workspace(0.0, stage::APPS);
-            assert!(windows.y >= layout.search.bottom() && windows.bottom() <= layout.dash.y);
+            assert!(windows.y >= layout.search.bottom() && windows.bottom() <= free.bottom());
             assert!(small.y >= layout.search.bottom() && small.bottom() <= layout.grid.y);
-            assert!(layout.grid.bottom() <= layout.dash.y);
+            assert!(layout.grid.bottom() <= free.bottom());
         }
     }
 
     #[test]
     fn neighbors_stay_in_sight() {
-        let layout = OverviewLayout::new(SCREEN);
+        let layout = OverviewLayout::new(SCREEN, &DashStyle::IN_OVERVIEW);
         assert!(layout.workspace(1.0, stage::WINDOWS).x < SCREEN.width);
     }
 

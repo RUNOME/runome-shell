@@ -1,4 +1,4 @@
-//! The overview: open windows, workspaces, search, applications and the dash.
+//! The overview: open windows, workspaces, search and applications.
 
 use std::{
     collections::HashMap,
@@ -11,6 +11,7 @@ use rtk::{Align, Color, Point, Rect, Size, TextStyle, apps::AppSystem};
 
 use crate::{
     background::Background,
+    dash::DashStyle,
     layout::{Grid, OverviewLayout, stage, to_rect},
     painter::{Cached, Look, Painter, TEXT_SIZE},
     scene::Scene,
@@ -22,11 +23,9 @@ use crate::{
 const MESSAGE_TEXT_SCALE: f32 = 1.4;
 const STAGE_DURATION: Duration = Duration::from_millis(250);
 const SCROLL_DURATION: Duration = Duration::from_millis(250);
+/// How far the applications move while they appear.
+const GRID_SLIDE: f32 = 88.0;
 const APP_TILE: Size = Size::new(124.0, 128.0);
-const DASH_ICON_SIZE: f32 = 56.0;
-const DASH_TILE: f32 = 68.0;
-const DASH_PADDING: f32 = 10.0;
-const DASH_SEPARATOR_WIDTH: f32 = 17.0;
 /// Room around the previews inside a workspace.
 const PREVIEW_MARGIN: f32 = 36.0;
 const PREVIEW_ICON_SIZE: f32 = 56.0;
@@ -35,17 +34,9 @@ const CLOSE_SIZE: f32 = 32.0;
 const VISIBLE_NEIGHBORS: f32 = 1.5;
 /// The desktop entry of the settings window.
 pub const SETTINGS_APP: &str = "org.runome.Settings";
-/// Applications in the dash before the user changes it, as desktop entry names of which the first installed one counts.
-const FAVORITES: &[&[&str]] = &[
-    &["firefox", "org.mozilla.firefox"],
-    &["org.runome.Nautilus", "org.gnome.Nautilus"],
-    &["org.gnome.Calendar"],
-    &["org.runome.TextEditor", "org.gnome.TextEditor"],
-    &["org.runome.Console", "org.gnome.Console"],
-    &[SETTINGS_APP, "org.gnome.Settings"],
-];
-
 pub struct Overview {
+    /// The dash that the rest makes room for.
+    pub dash: DashStyle,
     stage: Animation,
     scroll: Animation,
     page: Animation,
@@ -56,7 +47,6 @@ pub struct Overview {
     caret_x: f32,
     pub selected_result: usize,
     search_entry: Cached<(Look, String, String)>,
-    dash: Cached<DashContent>,
     tiles: HashMap<usize, Cached<(Look, bool)>>,
     dots: Cached<(Look, usize, usize)>,
     /// Icons, titles and close buttons of window previews.
@@ -73,22 +63,6 @@ struct AppTile {
     rect: Rect,
     opacity: f32,
     is_highlighted: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DashItem {
-    app: usize,
-    is_running: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct DashContent {
-    look: Look,
-    items: Vec<DashItem>,
-    /// Position of the first application that is only shown because it runs.
-    separator: Option<usize>,
-    hovered: Option<Target>,
-    is_grid_open: bool,
 }
 
 /// What the overview needs to know about the rest of the desktop.
@@ -112,7 +86,7 @@ impl Overview {
             caret_x: 0.0,
             selected_result: 0,
             search_entry: Cached::default(),
-            dash: Cached::default(),
+            dash: DashStyle::IN_OVERVIEW,
             tiles: HashMap::new(),
             dots: Cached::default(),
             icons: HashMap::new(),
@@ -121,6 +95,15 @@ impl Overview {
             close: Cached::default(),
             no_results: Cached::default(),
         }
+    }
+
+    fn layout(&self, screen: Size) -> OverviewLayout {
+        OverviewLayout::new(screen, &self.dash)
+    }
+
+    /// Returns how far the overview is open, from 0 to 1.
+    pub fn openness(&self, now: Instant) -> f32 {
+        self.stage.value(now).min(1.0)
     }
 
     /// Returns whether the overview is open or opening.
@@ -158,7 +141,6 @@ impl Overview {
     pub fn forget_apps(&mut self) {
         self.tiles.clear();
         self.icons.clear();
-        self.dash = Cached::default();
         self.selected_result = 0;
     }
 
@@ -172,7 +154,7 @@ impl Overview {
 
     /// Goes to the next or previous page of applications.
     pub fn step_page(&mut self, is_forward: bool, screen: Size, app_count: usize) {
-        let last = app_grid(screen).page_count(app_count) - 1;
+        let last = app_grid(&self.layout(screen)).page_count(app_count) - 1;
         let current = self.page.target() as usize;
         let page = if is_forward {
             (current + 1).min(last)
@@ -198,7 +180,7 @@ impl Overview {
 
     /// Returns where the next letter of a search goes.
     pub fn caret(&self, screen: Size) -> Rect {
-        let entry = OverviewLayout::new(screen).search;
+        let entry = self.layout(screen).search;
         Rect::new(entry.x + self.caret_x, entry.y, 1.0, entry.height)
     }
 
@@ -210,13 +192,10 @@ impl Overview {
     /// Paints everything below the panel, including the plain desktop when the overview is closed.
     pub fn paint(&mut self, screen: Size, context: &mut OverviewContext, painter: &mut Painter, scene: &mut Scene) {
         let stage = self.stage.value(context.now);
-        let layout = OverviewLayout::new(screen);
+        let layout = self.layout(screen);
         if stage > stage::DESKTOP {
             let opacity = stage.min(1.0);
-            // The controls slide in from the bottom while they appear.
-            let slide = (1.0 - opacity) * layout.dash.height;
             self.paint_search_entry(&layout, opacity, painter, scene);
-            self.paint_dash(layout.dash.translated(0.0, slide), opacity, context, painter, scene);
         }
         if self.is_searching() {
             self.paint_results(&layout, context, painter, scene);
@@ -414,14 +393,14 @@ impl Overview {
         scene: &mut Scene,
     ) {
         const DOTS_HEIGHT: f32 = 24.0;
-        let grid = app_grid(screen);
+        let grid = app_grid(layout);
         let count = context.apps.apps().len();
         let pages = grid.page_count(count);
         let scroll = self.page.value(context.now);
         if pages > 1 {
             let current = self.page.target() as usize;
             let size = Size::new(pages as f32 * DOTS_HEIGHT, DOTS_HEIGHT);
-            let center = Point::new(screen.width / 2.0, layout.grid.bottom() - DOTS_HEIGHT / 2.0);
+            let center = Point::new(layout.grid.center().x, layout.grid.bottom() - DOTS_HEIGHT / 2.0);
             let rect = Rect::centered_at(center, size);
             let texture = self.dots.get((painter.look, pages, current), |(_, pages, current)| {
                 draw_page_dots(*pages, *current, size, painter)
@@ -432,7 +411,7 @@ impl Overview {
                 scene.target(dot, Target::GridPage(page));
             }
         }
-        let slide = (1.0 - opacity) * layout.dash.height;
+        let slide = (1.0 - opacity) * GRID_SLIDE;
         for app in 0..count {
             let offset = (app / grid.page_size()) as f32 - scroll;
             if offset.abs() >= 1.0 {
@@ -478,7 +457,7 @@ impl Overview {
             return;
         }
         let width = found.len() as f32 * (APP_TILE.width + SPACING) - SPACING;
-        let mut x = (layout.screen.width - width) / 2.0;
+        let mut x = layout.results.center().x - width / 2.0;
         for (place, app) in found.iter().enumerate() {
             let rect = Rect::new(x.round(), layout.results.y, APP_TILE.width, APP_TILE.height);
             let is_highlighted = place == self.selected_result || context.hovered == Some(Target::App(*app));
@@ -492,137 +471,10 @@ impl Overview {
             x += APP_TILE.width + SPACING;
         }
     }
-
-    fn paint_dash(
-        &mut self,
-        area: Rect,
-        opacity: f32,
-        context: &OverviewContext,
-        painter: &mut Painter,
-        scene: &mut Scene,
-    ) {
-        let (items, separator) = dash_items(context);
-        let is_dash_target = |target: &Target| matches!(target, Target::DashApp(_) | Target::ShowApps);
-        let content = DashContent {
-            look: painter.look,
-            separator,
-            hovered: context.hovered.filter(is_dash_target),
-            is_grid_open: self.is_grid_open(),
-            items,
-        };
-        let separator_width = if separator.is_some() { DASH_SEPARATOR_WIDTH } else { 0.0 };
-        // The button for all applications takes one more tile.
-        let width = (content.items.len() + 1) as f32 * DASH_TILE + separator_width + DASH_PADDING * 2.0;
-        let rect = Rect::centered_at(area.center(), Size::new(width, area.height));
-        let tiles = dash_tiles(content.items.len(), separator, area.height);
-        let apps = content.items.clone();
-        let texture = self.dash.get(content, |content| {
-            draw_dash(content, &tiles, rect.size(), context.apps, painter)
-        });
-        scene.picture(&texture, rect, opacity);
-        let targets = apps
-            .iter()
-            .map(|item| Target::DashApp(item.app))
-            .chain([Target::ShowApps]);
-        for (tile, target) in tiles.iter().zip(targets) {
-            scene.target(tile.translated(rect.x, rect.y), target);
-        }
-        scene.target(rect, Target::Surface);
-    }
 }
 
-fn app_grid(screen: Size) -> Grid {
-    Grid::new(OverviewLayout::new(screen).grid, APP_TILE)
-}
-
-/// Lists the favorites, then other running applications, and says where the second part starts.
-fn dash_items(context: &OverviewContext) -> (Vec<DashItem>, Option<usize>) {
-    let mut running = Vec::new();
-    for window in context.compositor.windows() {
-        if let Some(app) = context.apps.of_window(&window.app_id())
-            && !running.contains(&app)
-        {
-            running.push(app);
-        }
-    }
-    let installed = |ids: &&[&str]| ids.iter().find_map(|id| context.apps.position(id));
-    let favorites: Vec<usize> = FAVORITES.iter().filter_map(installed).collect();
-    let mut items: Vec<DashItem> = favorites
-        .iter()
-        .map(|app| DashItem {
-            app: *app,
-            is_running: running.contains(app),
-        })
-        .collect();
-    let favorite_count = items.len();
-    let others = running.iter().filter(|app| !favorites.contains(app));
-    items.extend(others.map(|app| DashItem {
-        app: *app,
-        is_running: true,
-    }));
-    let has_others = items.len() > favorite_count && favorite_count > 0;
-    (items, has_others.then_some(favorite_count))
-}
-
-/// Returns the tile of every application and of the button for all of them.
-fn dash_tiles(count: usize, separator: Option<usize>, height: f32) -> Vec<Rect> {
-    (0..=count)
-        .map(|index| {
-            let is_after_separator = separator.is_some_and(|start| index >= start);
-            let shift = if is_after_separator { DASH_SEPARATOR_WIDTH } else { 0.0 };
-            let x = DASH_PADDING + index as f32 * DASH_TILE + shift;
-            Rect::new(x, 0.0, DASH_TILE, height)
-        })
-        .collect()
-}
-
-fn draw_dash(content: &DashContent, tiles: &[Rect], size: Size, apps: &AppSystem, painter: &mut Painter) -> Texture {
-    const RADIUS: f32 = 28.0;
-    const TILE_RADIUS: f32 = 16.0;
-    const RUNNING_DOT_RADIUS: f32 = 2.5;
-    let palette = painter.dark_palette();
-    let mut canvas = painter.canvas(size);
-    canvas.fill_rounded(Rect::from_size(size), RADIUS, palette.control);
-    let square = |tile: &Rect| Rect::centered_at(tile.center(), Size::new(DASH_TILE, DASH_TILE));
-    let icon_rect = |tile: &Rect| Rect::centered_at(tile.center(), Size::new(DASH_ICON_SIZE, DASH_ICON_SIZE));
-    for (item, tile) in content.items.iter().zip(tiles) {
-        if content.hovered == Some(Target::DashApp(item.app)) {
-            canvas.fill_rounded(square(tile), TILE_RADIUS, palette.control_hover);
-        }
-        let icon = &apps.apps()[item.app].icon;
-        painter.icon(&mut canvas, &[icon, "application-x-executable"], icon_rect(tile));
-        if item.is_running {
-            let dot = Point::new(tile.center().x, tile.bottom() - RUNNING_DOT_RADIUS * 2.0);
-            canvas.fill_circle(dot, RUNNING_DOT_RADIUS, palette.accent);
-        }
-    }
-    if let Some(tile) = content.separator.and_then(|index| tiles.get(index)) {
-        let x = tile.x - DASH_SEPARATOR_WIDTH / 2.0;
-        let line = Rect::centered_at(Point::new(x, tile.center().y), Size::new(1.0, DASH_ICON_SIZE));
-        canvas.fill(line, palette.control_hover);
-    }
-    if let Some(tile) = tiles.last() {
-        if content.is_grid_open || content.hovered == Some(Target::ShowApps) {
-            canvas.fill_rounded(square(tile), TILE_RADIUS, palette.control_hover);
-        }
-        draw_grid_symbol(&mut canvas, tile.center(), palette.text);
-    }
-    Texture::new(&canvas)
-}
-
-/// Draws three rows of three dots.
-fn draw_grid_symbol(canvas: &mut rtk::Canvas, center: Point, color: Color) {
-    const DOT_DISTANCE: f32 = 11.0;
-    const DOT_RADIUS: f32 = 3.0;
-    for row in -1..=1 {
-        for column in -1..=1 {
-            let dot = Point::new(
-                center.x + column as f32 * DOT_DISTANCE,
-                center.y + row as f32 * DOT_DISTANCE,
-            );
-            canvas.fill_circle(dot, DOT_RADIUS, color);
-        }
-    }
+fn app_grid(layout: &OverviewLayout) -> Grid {
+    Grid::new(layout.grid, APP_TILE)
 }
 
 fn draw_page_dots(pages: usize, current: usize, size: Size, painter: &Painter) -> Texture {
@@ -724,22 +576,14 @@ mod tests {
     }
 
     #[test]
-    fn dash_tiles_leave_room_for_the_separator() {
-        let tiles = dash_tiles(3, Some(2), 88.0);
-        assert_eq!(tiles.len(), 4);
-        assert_eq!(tiles[1].right(), tiles[2].x - DASH_SEPARATOR_WIDTH);
-        assert_eq!(tiles[2].right(), tiles[3].x);
-    }
-
-    #[test]
     fn the_grid_stops_at_the_last_page() {
         let screen = Size::new(1600.0, 1000.0);
         let mut overview = Overview::new();
-        let apps = app_grid(screen).page_size() + 1;
+        let apps = app_grid(&overview.layout(screen)).page_size() + 1;
         for _ in 0..3 {
             overview.step_page(true, screen, apps);
         }
         assert_eq!(overview.page.target(), 1.0);
-        assert!(app_grid(screen).tile(0).y > crate::layout::PANEL_HEIGHT);
+        assert!(app_grid(&overview.layout(screen)).tile(0).y > crate::layout::PANEL_HEIGHT);
     }
 }

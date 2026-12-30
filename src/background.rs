@@ -14,7 +14,7 @@ use crate::painter::{Cached, Look, Painter};
 /// Corner radius of a workspace at full size.
 const WORKSPACE_RADIUS: f32 = 30.0;
 const DESKTOP_COLOR: Color = Color::from_rgb(0x3d_3d_42);
-const OVERVIEW_COLOR: Color = Color::from_rgb(0x26_26_2a);
+pub const OVERVIEW_COLOR: Color = Color::from_rgb(0x26_26_2a);
 
 pub struct Background {
     picture: Option<Pixmap>,

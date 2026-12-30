@@ -9,9 +9,9 @@ use std::{
 use jiff::{ToSpan, ZonedDateTime, civil::Date};
 use rlibadwaita::ColorScheme;
 use rmutter::{
-    Actor, Compositor, Finger, Insets, KeyPress, Keysym, Logical, MediaKey, MouseButton, Picture, PicturePart,
-    Preferences, Rectangle, ScreenMode, ScreenPreference, ScreenSide, ScreenTurn, Shell, ShellAction, Texture,
-    TitleBar, TypedText, WindowId,
+    Actor, Compositor, Finger, Insets, KeyPress, Keysym, Logical, MediaKey, MenuPlace, MouseButton, Picture,
+    PicturePart, Preferences, Rectangle, ScreenMode, ScreenPreference, ScreenSide, ScreenTurn, Shell, ShellAction,
+    Texture, TitleBar, TypedText, WindowId,
 };
 use rtk::{
     IconLoader, Point, Rect, Size,
@@ -27,6 +27,8 @@ use tracing::{debug, error, warn};
 
 use crate::{
     background::Background,
+    context_menu::{Anchor, ContextMenu, MenuCommand},
+    dash::{Dash, DashContext, DashStyle, Edge, Presence},
     devices::{Devices, players::PlayerCommand},
     end_dialog::{EndDialog, EndDialogPicture},
     layout::{PANEL_HEIGHT, stage, to_rect},
@@ -39,6 +41,7 @@ use crate::{
     painter::{Cached, Look, Painter},
     panel::{Notice, Panel, PanelContent, clock_text},
     permission::Permissions,
+    run_dialog::RunDialog,
     scene::Scene,
     screen_keyboard::{self, Need, Presser, ScreenKeyboard},
     screenshot::{self, Screenshots},
@@ -81,6 +84,10 @@ pub struct RunomeShell {
     devices: Option<Devices>,
     level_popup: LevelPopup,
     overview: Overview,
+    dash: Dash,
+    /// The menu of a right click.
+    context_menu: Option<ContextMenu>,
+    run_dialog: Option<RunDialog>,
     switcher: Switcher,
     snap_preview: Cached<(Look, Size)>,
     title_bars: TitleBars,
@@ -198,6 +205,9 @@ impl RunomeShell {
             devices: None,
             level_popup: LevelPopup::new(),
             overview: Overview::new(),
+            dash: Dash::new(),
+            context_menu: None,
+            run_dialog: None,
             switcher: Switcher::default(),
             snap_preview: Cached::default(),
             title_bars: TitleBars::default(),
@@ -408,6 +418,8 @@ impl RunomeShell {
         self.apps = AppSystem::load();
         self.painter.icons = IconLoader::new();
         self.overview.forget_apps();
+        self.dash.forget_apps();
+        self.context_menu = None;
         self.hovered = None;
         self.pressed = None;
     }
@@ -429,6 +441,11 @@ impl RunomeShell {
         if !self.has_own_wallpaper {
             self.background.set_file(settings.wallpaper_file());
         }
+        let dash = DashStyle::new(settings);
+        self.dash.set_style(dash);
+        self.dash
+            .set_pins(settings.has_own_pins.then(|| settings.pinned_apps.clone()));
+        self.overview.dash = dash;
         compositor.set_preferences(preferences(settings));
     }
 
@@ -786,6 +803,127 @@ impl RunomeShell {
         }
     }
 
+    /// Goes through the windows of an application, or starts it when it has none.
+    fn dash_app_clicked(&mut self, compositor: &mut Compositor, app: usize) {
+        let is_of_app = |id: &WindowId| {
+            let window = compositor.window(*id);
+            window.is_some_and(|window| self.apps.of_window(&window.app_id()) == Some(app))
+        };
+        let is_in_use = !self.overview.is_open() && compositor.focused_window().is_some_and(|id| is_of_app(&id));
+        let next = compositor.recent_windows().into_iter().rfind(is_of_app);
+        match next.filter(|_| is_in_use) {
+            Some(id) => self.show_window(compositor, id),
+            None => self.open_from_dash(compositor, app),
+        }
+    }
+
+    /// Starts a terminal, even when one is open.
+    fn open_terminal(&mut self, compositor: &mut Compositor) {
+        const TERMINALS: [&str; 3] = ["org.runome.Console", "org.gnome.Console", "org.gnome.Terminal"];
+        let terminal = TERMINALS.iter().find_map(|id| self.apps.position(id));
+        if let Some(app) = terminal {
+            self.launch(compositor, app);
+        }
+    }
+
+    /// Keeps an application in the dash or takes it out.
+    fn pin(&mut self, app: usize, is_pinned: bool) {
+        let mut pinned = self.dash.pinned(&self.apps);
+        pinned.retain(|other| *other != app);
+        if is_pinned {
+            pinned.push(app);
+        }
+        let ids: Vec<String> = pinned.iter().map(|app| self.apps.apps()[*app].id.clone()).collect();
+        self.dash.set_pins(Some(ids.clone()));
+        if let Some(link) = &mut self.settings_link {
+            link.change(|settings| {
+                settings.has_own_pins = true;
+                settings.pinned_apps = ids;
+            });
+        }
+    }
+
+    /// Opens the menu of a part of the dash and returns whether it has one.
+    fn open_dash_menu(&mut self, compositor: &Compositor, target: Target) -> bool {
+        let Some(tile) = self.targets.area(target) else {
+            return false;
+        };
+        let anchor = Anchor::Beside(tile, self.dash.style().edge);
+        let menu = match target {
+            Target::DashApp(app) => {
+                let is_pinned = self.dash.pinned(&self.apps).contains(&app);
+                ContextMenu::for_app(compositor, &self.apps, app, is_pinned, anchor)
+            }
+            Target::ShowApps => ContextMenu::for_dock(anchor),
+            Target::App(app) => {
+                let is_pinned = self.dash.pinned(&self.apps).contains(&app);
+                let anchor = Anchor::Pointer(self.pointer);
+                ContextMenu::for_app(compositor, &self.apps, app, is_pinned, anchor)
+            }
+            _ => return false,
+        };
+        self.menu = None;
+        self.context_menu = Some(menu);
+        true
+    }
+
+    fn run_menu_command(&mut self, compositor: &mut Compositor, command: MenuCommand) {
+        self.context_menu = None;
+        match command {
+            MenuCommand::ShowWindow(id) => self.show_window(compositor, id),
+            MenuCommand::NewWindow(app) => self.launch(compositor, app),
+            MenuCommand::AppAction { app, index } => {
+                if let Some(action) = self.apps.apps()[app].actions.get(index) {
+                    compositor.launch(&action.command());
+                    self.overview.hide();
+                }
+            }
+            MenuCommand::Pin(app) => self.pin(app, true),
+            MenuCommand::Unpin(app) => self.pin(app, false),
+            MenuCommand::Quit(app) => {
+                let is_of_app = |id: &WindowId| {
+                    let window = compositor.window(*id);
+                    window.is_some_and(|window| self.apps.of_window(&window.app_id()) == Some(app))
+                };
+                let windows: Vec<WindowId> = compositor.recent_windows().into_iter().filter(is_of_app).collect();
+                for id in windows {
+                    compositor.close_window(id);
+                }
+            }
+            MenuCommand::TakePicture(id) => {
+                let area = compositor.window(id).map(|window| to_rect(compositor.place_of(window)));
+                self.screenshots.take_for_user(compositor, area, self.pointer);
+            }
+            MenuCommand::Minimize(id) => compositor.minimize_window(id),
+            MenuCommand::Place(id, placement) => compositor.place_window(id, placement),
+            MenuCommand::Move(id) => compositor.move_with_pointer(id),
+            MenuCommand::Resize(id) => compositor.resize_with_pointer(id),
+            MenuCommand::SetAbove(id, is_above) => compositor.set_above(id, is_above),
+            MenuCommand::MoveToWorkspace(id, workspace) => {
+                compositor.move_to_workspace(id, workspace);
+                compositor.activate_window(id);
+            }
+            MenuCommand::Close(id) => compositor.close_window(id),
+            MenuCommand::OpenSettings => self.open_settings(compositor),
+            MenuCommand::OpenSettingsPage(page) => self.open_settings_page(compositor, page),
+            MenuCommand::OpenTerminal => self.open_terminal(compositor),
+        }
+    }
+
+    /// Draws the bar with the applications.
+    fn paint_dash(&mut self, compositor: &Compositor, now: Instant, scene: &mut Scene) {
+        let context = DashContext {
+            compositor,
+            apps: &self.apps,
+            hovered: self.hovered,
+            now,
+            room: self.keyboard.room(),
+            openness: self.overview.openness(now),
+            is_grid_open: self.overview.is_grid_open(),
+        };
+        self.dash.paint(&context, &mut self.painter, scene);
+    }
+
     fn show_window(&mut self, compositor: &mut Compositor, id: WindowId) {
         compositor.activate_window(id);
         self.overview.hide();
@@ -844,11 +982,17 @@ impl RunomeShell {
                     compositor.activate_workspace(index);
                 }
             }
-            Target::DashApp(app) => self.open_from_dash(compositor, app),
+            Target::DashApp(app) => self.dash_app_clicked(compositor, app),
             Target::ShowApps if self.overview.is_grid_open() => self.overview.show(stage::WINDOWS),
             Target::ShowApps => self.overview.show(stage::APPS),
             Target::App(app) => self.launch(compositor, app),
             Target::GridPage(page) => self.overview.show_page(page),
+            Target::MenuEntry(row) => {
+                let command = self.context_menu.as_ref().and_then(|menu| menu.command(row));
+                if let Some(command) = command {
+                    self.run_menu_command(compositor, command);
+                }
+            }
             // These are only on the login screen.
             Target::GreeterAccount(_)
             | Target::GreeterBack
@@ -864,6 +1008,8 @@ impl RunomeShell {
             return;
         }
         self.menu = None;
+        self.context_menu = None;
+        self.run_dialog = None;
         self.dialog = None;
         if let Some(permissions) = &mut self.permissions {
             permissions.forget_typed();
@@ -990,7 +1136,7 @@ impl RunomeShell {
 
     /// Whether a dialog waits for an answer, which comes before everything else.
     fn has_dialog(&self) -> bool {
-        self.dialog.is_some() || self.is_asking_permission() || self.is_asking_to_share()
+        self.dialog.is_some() || self.run_dialog.is_some() || self.is_asking_permission() || self.is_asking_to_share()
     }
 
     fn close_question(&mut self) {
@@ -998,7 +1144,7 @@ impl RunomeShell {
             permissions.cancel();
         } else if let Some(sharing) = self.sharing.as_mut().filter(|sharing| sharing.is_asking()) {
             sharing.cancel();
-        } else {
+        } else if self.run_dialog.take().is_none() {
             self.dialog = None;
         }
     }
@@ -1008,6 +1154,11 @@ impl RunomeShell {
             permissions.confirm();
         } else if let Some(sharing) = self.sharing.as_mut().filter(|sharing| sharing.is_asking()) {
             sharing.confirm(compositor);
+        } else if let Some(dialog) = &mut self.run_dialog {
+            if let Some(command) = dialog.command() {
+                compositor.launch(&command);
+                self.run_dialog = None;
+            }
         } else {
             self.leave(compositor);
         }
@@ -1016,6 +1167,7 @@ impl RunomeShell {
     /// Shows the next question for a password once nothing else is open.
     fn follow_permissions(&mut self) {
         let is_busy = self.dialog.is_some()
+            || self.run_dialog.is_some()
             || self.is_asking_to_share()
             || self.screenshots.is_asking()
             || self.switcher.is_open()
@@ -1032,6 +1184,7 @@ impl RunomeShell {
     /// Follows the programs that see the screen, and shows the next question of one once nothing else is open.
     fn follow_sharing(&mut self, compositor: &mut Compositor) {
         let is_busy = self.dialog.is_some()
+            || self.run_dialog.is_some()
             || self.is_asking_permission()
             || self.screenshots.is_asking()
             || self.switcher.is_open()
@@ -1186,10 +1339,21 @@ impl Shell for RunomeShell {
     }
 
     fn insets(&self) -> Insets {
-        Insets {
+        let mut insets = Insets {
             top: PANEL_HEIGHT as i32,
             bottom: self.keyboard.height() as i32,
+            ..Insets::default()
+        };
+        let style = self.dash.style();
+        if style.presence == Presence::Always {
+            let depth = style.depth() as i32;
+            match style.edge {
+                Edge::Left => insets.left += depth,
+                Edge::Right => insets.right += depth,
+                Edge::Bottom => insets.bottom += depth,
+            }
         }
+        insets
     }
 
     fn paint(&mut self, compositor: &mut Compositor, screen: Size, scale: f32) -> Vec<Actor> {
@@ -1234,6 +1398,10 @@ impl Shell for RunomeShell {
             self.dialog_picture
                 .paint(dialog, room, self.hovered, &shade, &mut self.painter, &mut scene);
         }
+        if let Some(dialog) = &mut self.run_dialog {
+            let shade = self.background.shade(&self.painter);
+            dialog.paint(room, self.hovered, &shade, &mut self.painter, &mut scene);
+        }
         if let Some(permissions) = &mut self.permissions {
             let shade = self.background.shade(&self.painter);
             let state = (self.hovered, compositor.is_caps_lock_on());
@@ -1244,6 +1412,9 @@ impl Shell for RunomeShell {
             sharing.paint(room, self.hovered, &shade, &mut self.painter, &mut scene);
         }
         self.switcher.paint(screen, &mut self.painter, &mut scene);
+        if let Some(menu) = &mut self.context_menu {
+            menu.paint(screen, self.hovered, &mut self.painter, &mut scene);
+        }
         if self.overview.is_open() || !compositor.has_fullscreen_window() {
             self.paint_panel(compositor, &clock, &mut scene);
         }
@@ -1253,6 +1424,9 @@ impl Shell for RunomeShell {
                 .paint_banner(banner, &self.apps, place, &mut self.painter, &mut scene);
         }
         self.paint_snap_preview(compositor, &mut scene);
+        if self.overview.is_open() || !compositor.has_fullscreen_window() {
+            self.paint_dash(compositor, now, &mut scene);
+        }
         let mut context = OverviewContext {
             compositor,
             apps: &self.apps,
@@ -1297,17 +1471,20 @@ impl Shell for RunomeShell {
     fn is_animating(&self) -> bool {
         // The time now would miss the last step of an animation that ended after the frame was painted.
         self.overview.is_animating(self.painted_at)
+            || self.dash.is_animating(self.painted_at)
             || self.tray.is_animating(self.painted_at)
             || self.level_popup.is_animating(self.painted_at)
     }
 
     fn has_keyboard(&self) -> bool {
         let has_question = self.has_dialog() || self.screenshots.is_asking();
-        has_question || self.overview.is_open() || self.menu.is_some() || self.switcher.is_open()
+        let has_menu = self.menu.is_some() || self.context_menu.is_some();
+        has_question || has_menu || self.overview.is_open() || self.switcher.is_open()
     }
 
-    fn pointer_moved(&mut self, _compositor: &mut Compositor, position: Point) -> bool {
+    fn pointer_moved(&mut self, compositor: &mut Compositor, position: Point) -> bool {
         self.pointer = position;
+        self.dash.pointer_left();
         if self.keyboard.covers(position) && self.pressed.is_none() {
             self.hovered = None;
             return true;
@@ -1328,7 +1505,8 @@ impl Shell for RunomeShell {
             return true;
         }
         self.hovered = self.targets.at(position);
-        self.hovered.is_some() || self.has_keyboard()
+        let is_calling_dash = !compositor.has_fullscreen_window() && self.dash.pointer_moved(position, self.screen);
+        self.hovered.is_some() || is_calling_dash || self.has_keyboard()
     }
 
     fn button(&mut self, compositor: &mut Compositor, position: Point, button: MouseButton, is_pressed: bool) -> bool {
@@ -1363,6 +1541,18 @@ impl Shell for RunomeShell {
         let is_ours = target.is_some() || self.has_keyboard();
         if is_pressed {
             self.pressed = target;
+            if self.context_menu.is_some() && !matches!(target, Some(Target::MenuEntry(_) | Target::Surface)) {
+                self.context_menu = None;
+                self.pressed = None;
+                return true;
+            }
+            if button == MouseButton::Right
+                && let Some(target) = target
+                && self.open_dash_menu(compositor, target)
+            {
+                self.pressed = None;
+                return true;
+            }
             // A click outside of a menu only closes it.
             let is_in_menu = target.is_some_and(Target::is_in_menu);
             if self.menu.is_some() && !is_in_menu {
@@ -1395,6 +1585,17 @@ impl Shell for RunomeShell {
             self.keyboard.text_touched();
         }
         false
+    }
+
+    fn show_menu(&mut self, compositor: &mut Compositor, place: MenuPlace, position: Point) {
+        if self.has_keyboard() || self.lock_screen.is_some() {
+            return;
+        }
+        self.context_menu = match place {
+            MenuPlace::Desktop if self.is_elsewhere(position) => None,
+            MenuPlace::Desktop => Some(ContextMenu::for_desktop(position)),
+            MenuPlace::Window(id) => ContextMenu::for_window(compositor, id, position),
+        };
     }
 
     fn finger_up(&mut self, compositor: &mut Compositor, finger: Finger) {
@@ -1433,7 +1634,8 @@ impl Shell for RunomeShell {
             || self.has_dialog()
             || self.screenshots.is_asking()
             || self.switcher.is_open()
-            || self.menu.is_some();
+            || self.menu.is_some()
+            || self.context_menu.is_some();
         (self.overview.is_open() && !is_covered).then(|| self.overview.caret(self.screen))
     }
 
@@ -1458,10 +1660,18 @@ impl Shell for RunomeShell {
                 _ => {
                     if let Some(permissions) = self.permissions.as_mut().filter(|permissions| permissions.is_open()) {
                         permissions.key(press);
+                    } else if let Some(dialog) = &mut self.run_dialog {
+                        dialog.key(press);
                     } else if let Some(sharing) = &mut self.sharing {
                         sharing.key(press);
                     }
                 }
+            }
+        } else if let Some(menu) = &mut self.context_menu {
+            if press.key == Keysym::Escape {
+                self.context_menu = None;
+            } else if let Some(command) = menu.key(press.key) {
+                self.run_menu_command(compositor, command);
             }
         } else if self.switcher.is_open() {
             if press.key == Keysym::Escape {
@@ -1486,10 +1696,32 @@ impl Shell for RunomeShell {
         {
             return;
         }
+        // These come without a decision of the user, such as when Alt is let go after Alt and Space.
+        let is_by_itself = matches!(
+            action,
+            ShellAction::WorkspaceChanged | ShellAction::FinishSwitch | ShellAction::Media(_)
+        );
+        if !is_by_itself {
+            self.context_menu = None;
+        }
         match action {
             ShellAction::ToggleOverview => self.toggle_overview(stage::WINDOWS),
             ShellAction::Media(key) => self.media_key(key),
             ShellAction::Lock => self.lock(compositor),
+            ShellAction::ToggleMessages => self.toggle_menu(Menu::Calendar),
+            ShellAction::ToggleSystemMenu => self.toggle_menu(Menu::System),
+            ShellAction::RunCommand => {
+                self.menu = None;
+                self.overview.hide();
+                self.run_dialog = Some(RunDialog::default());
+            }
+            ShellAction::LogOut => self.ask_to_leave(Ending::LogOut),
+            ShellAction::OpenPinned(place) => {
+                if let Some(app) = self.dash.pinned(&self.apps).get(place) {
+                    self.dash_app_clicked(compositor, *app);
+                }
+            }
+            ShellAction::OpenTerminal => self.open_terminal(compositor),
             ShellAction::ToggleAppGrid => self.toggle_overview(stage::APPS),
             ShellAction::SwitchWindows { is_backward } if self.switcher.is_open() => self.switcher.step(is_backward),
             ShellAction::SwitchWindows { is_backward } => {
