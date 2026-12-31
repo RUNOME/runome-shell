@@ -93,6 +93,18 @@ impl Painter {
         }
     }
 
+    /// Draws the first symbol or icon that is installed.
+    pub fn first_symbol(&mut self, canvas: &mut Canvas, names: &[impl AsRef<str>], rect: Rect, color: Color) {
+        let size_px = self.size_px(rect.width);
+        let found = names.iter().map(AsRef::as_ref).find_map(|name| match name {
+            name if name.ends_with("-symbolic") => self.icons.symbol(name, size_px, color),
+            name => self.icons.icon(name, size_px),
+        });
+        if let Some(picture) = found {
+            canvas.draw_picture(&picture, rect);
+        }
+    }
+
     /// Draws a pill with one line of text.
     pub fn label(&mut self, text: &str, max_width: f32) -> (Texture, Size) {
         const PADDING: Size = Size::new(14.0, 6.0);

@@ -1,85 +1,104 @@
-//! The question which part of the screen a picture shows.
+//! What a picture or video shows, as the user chooses it.
 
-use rmutter::{Keysym, Texture};
-use rtk::{Align, Color, Point, Rect, Size, TextStyle};
+use std::time::{Duration, Instant};
 
-use crate::{
-    painter::{Cached, Look, Painter, TEXT_SIZE},
-    scene::Scene,
-};
+use rmutter::{CursorIcon, Keysym};
+use rtk::{Point, Rect, Size};
+
+use crate::window_layout;
 
 /// A smaller area counts as a click that chooses nothing.
 const SMALLEST_AREA: f32 = 8.0;
-const BORDER_WIDTH: f32 = 2.0;
-const SHADE_OPACITY: f32 = 0.5;
 /// How much of the screen the first area covers.
-const FIRST_AREA_SHARE: f32 = 0.5;
-/// How far from a corner of the area the pointer can take it.
-const CORNER_REACH: f32 = 14.0;
-const HANDLE_RADIUS: f32 = 7.0;
+const FIRST_AREA_SHARE: f32 = 0.25;
+/// How far from an edge or corner of the area the pointer can take it.
+const EDGE_REACH: f32 = 14.0;
+/// Room around the windows to choose from.
+const WINDOWS_MARGIN: f32 = 36.0;
+/// How long the pointer rests on a button before its hint appears.
+const HINT_DELAY: Duration = Duration::from_millis(300);
 
-const HINT_SIZE: Size = Size::new(400.0, 44.0);
-const HINT_GAP: f32 = 12.0;
-const BAR_SIZE: Size = Size::new(528.0, 84.0);
-const BAR_BOTTOM: f32 = 48.0;
-const BAR_PADDING: f32 = 10.0;
-const BAR_RADIUS: f32 = 22.0;
-const TILE_WIDTH: f32 = 88.0;
-const TILE_GAP: f32 = 4.0;
-const SYMBOL_SIZE: f32 = 24.0;
+pub const PANEL_SIZE: Size = Size::new(328.0, 168.0);
+const PANEL_BOTTOM: f32 = 59.0;
+/// The switch between a photo and a video, inside the panel.
+pub const KIND_SWITCH: Rect = Rect::new(18.0, 114.0, 89.0, 34.0);
 
 /// What the picture shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-enum Mode {
+pub enum Mode {
     #[default]
     Area,
     Screen,
     Window,
 }
 
+/// Something in the panel that can be pressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BarButton {
+pub enum Control {
     Mode(Mode),
-    /// Whether a video is recorded instead of taking a picture.
+    Photo,
     Video,
-    Pointer,
     Shutter,
+    Pointer,
+    Close,
 }
 
-impl BarButton {
-    const ALL: [BarButton; 6] = [
-        BarButton::Mode(Mode::Area),
-        BarButton::Mode(Mode::Screen),
-        BarButton::Mode(Mode::Window),
-        BarButton::Video,
-        BarButton::Pointer,
-        BarButton::Shutter,
+impl Control {
+    /// The front ones come first.
+    pub const ALL: [Control; 8] = [
+        Control::Close,
+        Control::Mode(Mode::Area),
+        Control::Mode(Mode::Screen),
+        Control::Mode(Mode::Window),
+        Control::Photo,
+        Control::Video,
+        Control::Shutter,
+        Control::Pointer,
     ];
 
-    fn face(self) -> (&'static str, &'static str) {
+    /// Returns where it is in the panel, over whose corner the last one sticks out.
+    pub fn place(self) -> Rect {
+        const MODE_TOP: f32 = 19.0;
+        const MODE_SIZE: Size = Size::new(89.0, 76.0);
+        const MODE_DISTANCE: f32 = 101.0;
+        const KIND_SIZE: Size = Size::new(40.0, 28.0);
+        const KIND_MARGIN: f32 = 3.0;
+        const SHUTTER_SIZE: f32 = 48.0;
+        const POINTER_X: f32 = 289.0;
+        const POINTER_SIZE: f32 = 40.0;
+        const CLOSE_CENTER: Point = Point::new(322.0, 6.0);
+        const CLOSE_SIZE: f32 = 48.0;
+        let mode = |index: f32| {
+            let x = KIND_SWITCH.x + index * MODE_DISTANCE;
+            Rect::new(x, MODE_TOP, MODE_SIZE.width, MODE_SIZE.height)
+        };
+        let kind = |x: f32| Rect::new(x, KIND_SWITCH.y + KIND_MARGIN, KIND_SIZE.width, KIND_SIZE.height);
+        let circle = |center: Point, size: f32| Rect::centered_at(center, Size::new(size, size));
+        let row_y = KIND_SWITCH.center().y;
         match self {
-            BarButton::Mode(Mode::Area) => ("Selection", "edit-select-all-symbolic"),
-            BarButton::Mode(Mode::Screen) => ("Screen", "video-display-symbolic"),
-            BarButton::Mode(Mode::Window) => ("Window", "focus-windows-symbolic"),
-            BarButton::Video => ("Video", "camera-video-symbolic"),
-            BarButton::Pointer => ("Pointer", "input-mouse-symbolic"),
-            BarButton::Shutter => ("Capture", "camera-photo-symbolic"),
+            Control::Mode(Mode::Area) => mode(0.0),
+            Control::Mode(Mode::Screen) => mode(1.0),
+            Control::Mode(Mode::Window) => mode(2.0),
+            Control::Photo => kind(KIND_SWITCH.x + KIND_MARGIN),
+            Control::Video => kind(KIND_SWITCH.right() - KIND_MARGIN - KIND_SIZE.width),
+            Control::Shutter => circle(Point::new(PANEL_SIZE.width / 2.0, row_y), SHUTTER_SIZE),
+            Control::Pointer => circle(Point::new(POINTER_X, row_y), POINTER_SIZE),
+            Control::Close => circle(CLOSE_CENTER, CLOSE_SIZE),
         }
     }
 
-    /// Returns where the button is in the bar.
-    fn place(self) -> Rect {
-        let index = BarButton::ALL
-            .iter()
-            .position(|button| *button == self)
-            .unwrap_or_default();
-        let x = BAR_PADDING + index as f32 * (TILE_WIDTH - TILE_GAP);
-        Rect::new(
-            x,
-            BAR_PADDING,
-            TILE_WIDTH - TILE_GAP * 2.0,
-            BAR_SIZE.height - BAR_PADDING * 2.0,
-        )
+    /// Returns what the hint of the button says.
+    pub fn hint(self) -> Option<&'static str> {
+        match self {
+            Control::Mode(Mode::Area) => Some("Area Selection"),
+            Control::Mode(Mode::Screen) => Some("Screen Selection"),
+            Control::Mode(Mode::Window) => Some("Window Selection"),
+            Control::Photo => Some("Take Screenshot"),
+            Control::Video => Some("Record Screen"),
+            Control::Shutter => Some("Capture"),
+            Control::Pointer => Some("Show Pointer"),
+            Control::Close => None,
+        }
     }
 }
 
@@ -89,140 +108,264 @@ pub enum Pressed {
     Nothing,
     /// The user wants the picture now.
     Shutter,
+    Close,
 }
 
 /// What the pointer changes while the button is held.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Grab {
-    /// Draws the area from this corner to the pointer.
-    From(Point),
+    /// Stretches the area from the sides that stay where they are.
+    Stretch { x: Option<f32>, y: Option<f32> },
     /// Moves the area, whose corner was this far from the pointer.
     Move(Point),
 }
 
-/// The question which part of the screen the user wants.
+/// What is the same the next time.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Remembered {
+    mode: Mode,
+    area: Option<Rect>,
+    pub shows_pointer: bool,
+}
+
+/// A window to choose, with the place where it is shown for that.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShownWindow {
+    pub screen: Rect,
+    pub place: Rect,
+}
+
+/// What the user chose.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Choice {
+    /// A part of a screen.
+    Area {
+        screen: Rect,
+        area: Rect,
+    },
+    Screen(Rect),
+    /// The number of a window.
+    Window(usize),
+}
+
+/// The question what the user wants a picture of.
 #[derive(Debug)]
 pub struct Chooser {
     /// Every screen, starting with the main one.
     screens: Vec<Rect>,
-    /// The screen the picture is of, unless a window decides it.
     screen: Rect,
     mode: Mode,
     grab: Option<Grab>,
     area: Rect,
-    /// Where the windows in view are, the front one first.
-    windows: Vec<Rect>,
+    /// The front window comes first.
+    windows: Vec<ShownWindow>,
     chosen_window: usize,
     shows_pointer: bool,
     /// Whether the user wants a video, or nothing when only a picture is possible.
     is_video: Option<bool>,
+    pointer: Point,
+    hovered: Option<(Control, Instant)>,
 }
 
-/// What the bar with the buttons shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct BarLook {
-    mode: Mode,
-    is_video: Option<bool>,
-    shows_pointer: bool,
-    has_windows: bool,
+/// Moves windows apart so that all of them can be seen.
+fn spread(windows: &[Rect], screens: &[Rect]) -> Vec<ShownWindow> {
+    let main = screens.first().copied().unwrap_or_default();
+    let screen_of = |window: &Rect| {
+        let screen = screens.iter().find(|screen| screen.contains(window.center()));
+        screen.copied().unwrap_or(main)
+    };
+    let mut shown: Vec<ShownWindow> = windows
+        .iter()
+        .map(|window| ShownWindow {
+            screen: screen_of(window),
+            place: *window,
+        })
+        .collect();
+    for screen in screens {
+        let here: Vec<usize> = (0..shown.len())
+            .filter(|index| shown[*index].screen == *screen)
+            .collect();
+        let frames: Vec<Rect> = here.iter().map(|index| windows[*index]).collect();
+        let bottom = if *screen == main {
+            panel_place(main).y
+        } else {
+            screen.bottom()
+        };
+        let area = Rect::new(screen.x, screen.y, screen.width, bottom - screen.y).inset(WINDOWS_MARGIN);
+        for (index, place) in here.into_iter().zip(window_layout::arrange(&frames, area)) {
+            shown[index].place = place;
+        }
+    }
+    shown
 }
 
-fn bar_place(screen: Rect) -> Rect {
-    let x = ((screen.width - BAR_SIZE.width) / 2.0).round();
-    Rect::new(
-        screen.x + x,
-        screen.bottom() - BAR_BOTTOM - BAR_SIZE.height,
-        BAR_SIZE.width,
-        BAR_SIZE.height,
-    )
+pub fn panel_place(screen: Rect) -> Rect {
+    let x = ((screen.width - PANEL_SIZE.width) / 2.0).round();
+    let y = screen.bottom() - PANEL_BOTTOM - PANEL_SIZE.height;
+    Rect::new(screen.x + x, y, PANEL_SIZE.width, PANEL_SIZE.height)
 }
 
-fn corners(area: Rect) -> [Point; 4] {
-    [
-        Point::new(area.x, area.y),
-        Point::new(area.right(), area.y),
-        Point::new(area.x, area.bottom()),
-        Point::new(area.right(), area.bottom()),
-    ]
+fn first_area(screen: Rect) -> Rect {
+    let size = Size::new(
+        (screen.width * FIRST_AREA_SHARE).round(),
+        (screen.height * FIRST_AREA_SHARE).round(),
+    );
+    let place = Rect::centered_at(screen.center(), size);
+    Rect::new(place.x.round(), place.y.round(), size.width, size.height)
 }
 
 impl Chooser {
-    /// Starts on the main screen, which is the first one.
-    pub fn new(screens: Vec<Rect>, windows: Vec<Rect>, shows_pointer: bool, is_video: Option<bool>) -> Self {
-        let screen = screens.first().copied().unwrap_or_default();
-        let (width, height) = (screen.width * FIRST_AREA_SHARE, screen.height * FIRST_AREA_SHARE);
-        let (x, y) = ((screen.width - width) / 2.0, (screen.height - height) / 2.0);
+    /// Starts with what was used the last time, on the main screen, which is the first one.
+    pub fn new(screens: Vec<Rect>, windows: &[Rect], last: Remembered, is_video: Option<bool>) -> Self {
+        let main = screens.first().copied().unwrap_or_default();
+        let holds = |screen: &&Rect, area: Rect| {
+            area.x >= screen.x
+                && area.y >= screen.y
+                && area.right() <= screen.right()
+                && area.bottom() <= screen.bottom()
+        };
+        let last_area = last
+            .area
+            .and_then(|area| Some((area, *screens.iter().find(|screen| holds(screen, area))?)));
+        let (area, screen) = last_area.unwrap_or_else(|| (first_area(main), main));
+        let mode = match last.mode {
+            Mode::Window if windows.is_empty() => Mode::Screen,
+            mode => mode,
+        };
         Self {
+            windows: spread(windows, &screens),
             screens,
             screen,
-            mode: Mode::default(),
+            mode,
             grab: None,
-            area: Rect::new(x.round(), y.round(), width.round(), height.round()),
-            windows,
+            area,
             chosen_window: 0,
-            shows_pointer,
+            shows_pointer: last.shows_pointer,
             is_video,
+            pointer: Point::default(),
+            hovered: None,
         }
+    }
+
+    pub fn remembered(&self) -> Remembered {
+        Remembered {
+            mode: self.mode,
+            area: Some(self.area),
+            shows_pointer: self.shows_pointer,
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
 
     pub fn shows_pointer(&self) -> bool {
         self.shows_pointer
     }
 
-    pub fn is_video(&self) -> bool {
-        self.is_video == Some(true)
+    /// Returns whether the user wants a video, or nothing when only a picture is possible.
+    pub fn is_video(&self) -> Option<bool> {
+        self.is_video
     }
 
-    /// Returns the number of the chosen window when the picture shows only that.
-    pub fn window(&self) -> Option<usize> {
-        (self.mode == Mode::Window).then_some(self.chosen_window)
+    pub fn windows(&self) -> &[ShownWindow] {
+        &self.windows
     }
 
-    fn toggle_video(&mut self) {
-        self.is_video = self.is_video.map(|is_video| !is_video);
+    pub fn is_dragging(&self) -> bool {
+        self.grab.is_some()
     }
 
-    /// Returns the chosen area, or nothing for the whole screen.
-    pub fn area(&self) -> Option<Rect> {
+    pub fn choice(&self) -> Choice {
         match self.mode {
-            Mode::Area => Some(self.area),
-            Mode::Screen => None,
-            Mode::Window => self.windows.get(self.chosen_window).copied(),
+            Mode::Area => Choice::Area {
+                screen: self.screen,
+                area: self.area,
+            },
+            Mode::Screen => Choice::Screen(self.screen),
+            Mode::Window => Choice::Window(self.chosen_window),
         }
     }
 
-    /// Returns the screen that the picture is taken of.
-    pub fn screen(&self) -> Rect {
-        let window = self
-            .windows
-            .get(self.chosen_window)
-            .filter(|_| self.mode == Mode::Window);
-        window
-            .and_then(|window| self.screen_at(window.center()))
-            .unwrap_or(self.screen)
+    pub fn main_screen(&self) -> Rect {
+        self.screens.first().copied().unwrap_or_default()
+    }
+
+    /// Returns the button below the pointer.
+    pub fn hovered(&self) -> Option<Control> {
+        self.hovered.map(|(control, _)| control)
+    }
+
+    /// Returns the button whose hint is shown.
+    pub fn explained(&self, now: Instant) -> Option<Control> {
+        let (control, since) = self.hovered?;
+        (now.saturating_duration_since(since) >= HINT_DELAY).then_some(control)
+    }
+
+    /// Returns how long it takes until a hint appears.
+    pub fn until_hint(&self, now: Instant) -> Option<Duration> {
+        let (_, since) = self.hovered?;
+        let left = HINT_DELAY.saturating_sub(now.saturating_duration_since(since));
+        (!left.is_zero()).then_some(left)
+    }
+
+    /// Returns the window below the pointer.
+    pub fn hovered_window(&self) -> Option<usize> {
+        let is_free = self.mode == Mode::Window && self.control_at(self.pointer).is_none();
+        self.window_at(self.pointer).filter(|_| is_free)
+    }
+
+    fn window_at(&self, position: Point) -> Option<usize> {
+        self.windows.iter().position(|window| window.place.contains(position))
     }
 
     fn screen_at(&self, position: Point) -> Option<Rect> {
         self.screens.iter().copied().find(|screen| screen.contains(position))
     }
 
-    fn main_screen(&self) -> Rect {
-        self.screens.first().copied().unwrap_or_default()
+    fn control_at(&self, position: Point) -> Option<Control> {
+        let panel = panel_place(self.main_screen());
+        let inside = Point::new(position.x - panel.x, position.y - panel.y);
+        Control::ALL
+            .into_iter()
+            .find(|control| control.place().contains(inside) && self.is_possible(*control))
     }
 
-    fn choose(&mut self, mode: Mode) {
-        if mode != Mode::Window || !self.windows.is_empty() {
-            self.mode = mode;
+    pub fn is_possible(&self, control: Control) -> bool {
+        match control {
+            Control::Mode(Mode::Window) => !self.windows.is_empty(),
+            Control::Video => self.is_video.is_some(),
+            _ => true,
         }
     }
 
+    fn use_control(&mut self, control: Control) -> Pressed {
+        if !self.is_possible(control) {
+            return Pressed::Nothing;
+        }
+        match control {
+            Control::Mode(mode) => self.mode = mode,
+            Control::Photo => self.is_video = self.is_video.map(|_| false),
+            Control::Video => self.is_video = Some(true),
+            Control::Pointer => self.shows_pointer = !self.shows_pointer,
+            Control::Shutter => return Pressed::Shutter,
+            Control::Close => return Pressed::Close,
+        }
+        Pressed::Nothing
+    }
+
     pub fn key(&mut self, key: Keysym) {
+        let step = |x: f32, y: f32| Point::new(x, y);
         match key {
-            Keysym::s => self.choose(Mode::Area),
-            Keysym::c => self.choose(Mode::Screen),
-            Keysym::w => self.choose(Mode::Window),
-            Keysym::p => self.shows_pointer = !self.shows_pointer,
-            Keysym::v => self.toggle_video(),
+            Keysym::s => _ = self.use_control(Control::Mode(Mode::Area)),
+            Keysym::c => _ = self.use_control(Control::Mode(Mode::Screen)),
+            Keysym::w => _ = self.use_control(Control::Mode(Mode::Window)),
+            Keysym::p => _ = self.use_control(Control::Pointer),
+            Keysym::v => self.is_video = self.is_video.map(|is_video| !is_video),
+            Keysym::Left => self.choose_beside(step(-1.0, 0.0)),
+            Keysym::Right => self.choose_beside(step(1.0, 0.0)),
+            Keysym::Up => self.choose_beside(step(0.0, -1.0)),
+            Keysym::Down => self.choose_beside(step(0.0, 1.0)),
             Keysym::Tab if self.mode == Mode::Window => {
                 self.chosen_window = (self.chosen_window + 1) % self.windows.len().max(1);
             }
@@ -230,69 +373,132 @@ impl Chooser {
         }
     }
 
-    pub fn press(&mut self, position: Point) -> Pressed {
-        let bar = bar_place(self.main_screen());
-        if bar.contains(position) {
-            let inside = Point::new(position.x - bar.x, position.y - bar.y);
-            match BarButton::ALL.iter().find(|button| button.place().contains(inside)) {
-                Some(BarButton::Mode(mode)) => self.choose(*mode),
-                Some(BarButton::Video) => self.toggle_video(),
-                Some(BarButton::Pointer) => self.shows_pointer = !self.shows_pointer,
-                Some(BarButton::Shutter) => return Pressed::Shutter,
-                None => {}
+    /// Chooses the next window or screen in a direction.
+    fn choose_beside(&mut self, step: Point) {
+        match self.mode {
+            Mode::Area => {}
+            Mode::Screen => {
+                let next = nearest(&self.screens, self.screen, step);
+                self.screen = next.map_or(self.screen, |index| self.screens[index]);
             }
+            Mode::Window => {
+                let places: Vec<Rect> = self.windows.iter().map(|window| window.place).collect();
+                if let Some(chosen) = places.get(self.chosen_window) {
+                    self.chosen_window = nearest(&places, *chosen, step).unwrap_or(self.chosen_window);
+                }
+            }
+        }
+    }
+
+    pub fn press(&mut self, position: Point, now: Instant) -> Pressed {
+        self.point_at(position, now);
+        if let Some(control) = self.control_at(position) {
+            return self.use_control(control);
+        }
+        if panel_place(self.main_screen()).contains(position) {
             return Pressed::Nothing;
         }
         match self.mode {
             Mode::Area => {
-                self.grab = Some(self.grab_at(position));
-                if matches!(self.grab, Some(Grab::From(start)) if start == position) {
+                let grab = self.grab_at(position);
+                if grab.is_none() {
                     self.screen = self.screen_at(position).unwrap_or(self.screen);
                 }
+                self.grab = Some(grab.unwrap_or(Grab::Stretch {
+                    x: Some(position.x),
+                    y: Some(position.y),
+                }));
             }
             Mode::Screen => self.screen = self.screen_at(position).unwrap_or(self.screen),
-            Mode::Window => {
-                let found = self.windows.iter().position(|window| window.contains(position));
-                self.chosen_window = found.unwrap_or(self.chosen_window);
-            }
+            Mode::Window => self.chosen_window = self.window_at(position).unwrap_or(self.chosen_window),
         }
         Pressed::Nothing
     }
 
-    /// Returns what the pointer takes: a corner, the whole area or a new one.
-    fn grab_at(&self, position: Point) -> Grab {
-        let is_near = |corner: &Point| {
-            (corner.x - position.x).abs() <= CORNER_REACH && (corner.y - position.y).abs() <= CORNER_REACH
-        };
-        let corners = corners(self.area);
-        if let Some(index) = corners.iter().position(is_near) {
-            // The corners are listed so that opposite ones are at the same distance from both ends.
-            return Grab::From(corners[corners.len() - 1 - index]);
+    /// Returns what the pointer takes of the area: a side, a corner or all of it.
+    fn grab_at(&self, position: Point) -> Option<Grab> {
+        let area = self.area;
+        let is_near = |edge: f32, value: f32| (edge - value).abs() <= EDGE_REACH;
+        let wide = Rect::new(
+            area.x - EDGE_REACH,
+            area.y - EDGE_REACH,
+            area.width + EDGE_REACH * 2.0,
+            area.height + EDGE_REACH * 2.0,
+        );
+        if !wide.contains(position) {
+            return None;
         }
-        if self.area.contains(position) {
-            Grab::Move(Point::new(position.x - self.area.x, position.y - self.area.y))
-        } else {
-            Grab::From(position)
+        // The side across from the one that is taken stays where it is.
+        let fixed = |start: f32, end: f32, value: f32| match (is_near(start, value), is_near(end, value)) {
+            (_, true) => Some(start),
+            (true, false) => Some(end),
+            (false, false) => None,
+        };
+        let x = fixed(area.x, area.right(), position.x);
+        let y = fixed(area.y, area.bottom(), position.y);
+        if x.is_none() && y.is_none() {
+            return Some(Grab::Move(Point::new(position.x - area.x, position.y - area.y)));
+        }
+        Some(Grab::Stretch { x, y })
+    }
+
+    /// Returns the shape of the pointer, which says what a press would do.
+    pub fn pointer_shape(&self) -> CursorIcon {
+        let is_on_panel = panel_place(self.main_screen()).contains(self.pointer);
+        if self.mode != Mode::Area || (self.grab.is_none() && (is_on_panel || self.hovered.is_some())) {
+            return CursorIcon::Default;
+        }
+        let center = self.area.center();
+        match self.grab.or_else(|| self.grab_at(self.pointer)) {
+            None => CursorIcon::Crosshair,
+            Some(Grab::Move(_)) => CursorIcon::Move,
+            Some(Grab::Stretch { x: Some(_), y: None }) => CursorIcon::EwResize,
+            Some(Grab::Stretch { x: None, y: Some(_) }) => CursorIcon::NsResize,
+            Some(Grab::Stretch { .. }) => {
+                let is_falling = (self.pointer.x < center.x) == (self.pointer.y < center.y);
+                if is_falling {
+                    CursorIcon::NwseResize
+                } else {
+                    CursorIcon::NeswResize
+                }
+            }
         }
     }
 
-    pub fn drag(&mut self, position: Point) {
-        let screen = self.screen;
+    /// Follows the pointer, which stretches or moves the area while it holds it.
+    pub fn point_at(&mut self, position: Point, now: Instant) {
+        self.pointer = position;
+        if self.grab.is_some() {
+            self.hovered = None;
+            self.drag(position);
+            return;
+        }
+        let control = self.control_at(position);
+        if control != self.hovered() {
+            self.hovered = control.map(|control| (control, now));
+        }
+    }
+
+    fn drag(&mut self, position: Point) {
+        let (screen, area) = (self.screen, self.area);
         match self.grab {
-            Some(Grab::From(start)) => {
-                let end = Point::new(
-                    position.x.clamp(screen.x, screen.right()),
-                    position.y.clamp(screen.y, screen.bottom()),
-                );
-                let (width, height) = ((start.x - end.x).abs(), (start.y - end.y).abs());
+            Some(Grab::Stretch { x, y }) => {
+                let between = |fixed: Option<f32>, value: f32, old: (f32, f32)| match fixed {
+                    Some(fixed) => (fixed.min(value), (fixed - value).abs()),
+                    None => old,
+                };
+                let end_x = position.x.clamp(screen.x, screen.right());
+                let end_y = position.y.clamp(screen.y, screen.bottom());
+                let (left, width) = between(x, end_x, (area.x, area.width));
+                let (top, height) = between(y, end_y, (area.y, area.height));
                 if width >= SMALLEST_AREA && height >= SMALLEST_AREA {
-                    self.area = Rect::new(start.x.min(end.x), start.y.min(end.y), width, height);
+                    self.area = Rect::new(left, top, width, height);
                 }
             }
             Some(Grab::Move(hold)) => {
                 let limited = |value: f32, start: f32, room: f32| value.clamp(start, start + room.max(0.0));
-                self.area.x = limited(position.x - hold.x, screen.x, screen.width - self.area.width);
-                self.area.y = limited(position.y - hold.y, screen.y, screen.height - self.area.height);
+                self.area.x = limited(position.x - hold.x, screen.x, screen.width - area.width);
+                self.area.y = limited(position.y - hold.y, screen.y, screen.height - area.height);
             }
             None => {}
         }
@@ -303,149 +509,20 @@ impl Chooser {
     }
 }
 
-#[derive(Default)]
-pub struct ChooserPicture {
-    hint: Cached<(Look, &'static str)>,
-    bar: Cached<(Look, BarLook)>,
-    line: Cached<Look>,
-    handle: Cached<Look>,
-}
-
-impl ChooserPicture {
-    /// Says what a program wants, above the bar.
-    pub fn paint_hint(&mut self, hint: &'static str, screen: Size, painter: &mut Painter, scene: &mut Scene) {
-        let picture = self.hint.get((painter.look, hint), |(_, hint)| {
-            let palette = painter.dark_palette();
-            let mut canvas = painter.canvas(HINT_SIZE);
-            let rect = Rect::from_size(HINT_SIZE);
-            canvas.fill_rounded(rect, HINT_SIZE.height / 2.0, palette.popover);
-            let style = TextStyle::new(TEXT_SIZE, palette.text).align(Align::Center);
-            painter.text.draw(&mut canvas, hint, rect, style);
-            Texture::new(&canvas)
-        });
-        let x = ((screen.width - HINT_SIZE.width) / 2.0).round();
-        let y = bar_place(Rect::from_size(screen)).y - HINT_GAP - HINT_SIZE.height;
-        scene.picture(&picture, Rect::new(x, y, HINT_SIZE.width, HINT_SIZE.height), 1.0);
-    }
-
-    /// Paints the question on one screen.
-    pub fn paint(&mut self, chooser: &Chooser, whole: Rect, shade: &Texture, painter: &mut Painter, scene: &mut Scene) {
-        // The bar would be in the way while an area is drawn.
-        if chooser.grab.is_none() && whole == chooser.main_screen() {
-            let look = BarLook {
-                mode: chooser.mode,
-                is_video: chooser.is_video,
-                shows_pointer: chooser.shows_pointer,
-                has_windows: !chooser.windows.is_empty(),
-            };
-            let bar = self.bar.get((painter.look, look), |(_, look)| draw_bar(*look, painter));
-            scene.picture(&bar, bar_place(whole), 1.0);
-        }
-        if whole != chooser.screen() {
-            scene.picture(shade, whole, SHADE_OPACITY);
-            return;
-        }
-        let Some(area) = chooser.area() else {
-            return;
-        };
-        let line = self.line.get(painter.look, |_| {
-            let size = Size::new(1.0, 1.0);
-            let mut canvas = painter.canvas(size);
-            canvas.fill(Rect::from_size(size), Color::WHITE);
-            Texture::new(&canvas)
-        });
-        let handle = self.handle.get(painter.look, |_| {
-            let mut canvas = painter.canvas(Size::new(HANDLE_RADIUS * 2.0, HANDLE_RADIUS * 2.0));
-            canvas.fill_circle(Point::new(HANDLE_RADIUS, HANDLE_RADIUS), HANDLE_RADIUS, Color::WHITE);
-            Texture::new(&canvas)
-        });
-        if chooser.mode == Mode::Area {
-            for corner in corners(area) {
-                let size = HANDLE_RADIUS * 2.0;
-                let place = Rect::new(corner.x - HANDLE_RADIUS, corner.y - HANDLE_RADIUS, size, size);
-                scene.picture(&handle, place, 1.0);
-            }
-        }
-        let outside = Rect::new(
-            area.x - BORDER_WIDTH,
-            area.y - BORDER_WIDTH,
-            area.width + BORDER_WIDTH * 2.0,
-            area.height + BORDER_WIDTH * 2.0,
-        );
-        for side in around(area, outside) {
-            scene.picture(&line, side, 1.0);
-        }
-        for side in around(outside, whole) {
-            scene.picture(shade, side, SHADE_OPACITY);
-        }
-    }
-}
-
-fn draw_bar(look: BarLook, painter: &mut Painter) -> Texture {
-    const TILE_RADIUS: f32 = 14.0;
-    const LABEL_HEIGHT: f32 = 20.0;
-    const LABEL_SIZE: f32 = 12.0;
-    const SYMBOL_TOP: f32 = 10.0;
-    const DISABLED_OPACITY: f32 = 0.4;
-    let palette = painter.dark_palette();
-    let mut canvas = painter.canvas(BAR_SIZE);
-    canvas.fill_rounded(Rect::from_size(BAR_SIZE), BAR_RADIUS, palette.popover);
-    for button in BarButton::ALL {
-        let place = button.place();
-        let (label, symbol) = match button {
-            BarButton::Shutter if look.is_video == Some(true) => ("Record", "media-record-symbolic"),
-            _ => button.face(),
-        };
-        let is_enabled = match button {
-            BarButton::Mode(Mode::Window) => look.has_windows,
-            BarButton::Video => look.is_video.is_some(),
-            _ => true,
-        };
-        let is_on = match button {
-            BarButton::Mode(mode) => mode == look.mode,
-            BarButton::Video => look.is_video == Some(true),
-            BarButton::Pointer => look.shows_pointer,
-            BarButton::Shutter => false,
-        };
-        if button == BarButton::Shutter {
-            canvas.fill_rounded(place, TILE_RADIUS, palette.accent);
-        } else if is_on {
-            canvas.fill_rounded(place, TILE_RADIUS, palette.control_hover);
-        }
-        let ink = if is_enabled {
-            palette.text
-        } else {
-            palette.text.with_opacity(DISABLED_OPACITY)
-        };
-        let symbol_x = place.center().x - SYMBOL_SIZE / 2.0;
-        let symbol_place = Rect::new(symbol_x, place.y + SYMBOL_TOP, SYMBOL_SIZE, SYMBOL_SIZE);
-        painter.symbol(&mut canvas, symbol, symbol_place, ink);
-        let label_place = Rect::new(place.x, place.bottom() - LABEL_HEIGHT - 4.0, place.width, LABEL_HEIGHT);
-        let style = TextStyle::new(LABEL_SIZE, ink).align(Align::Center);
-        painter.text.draw(&mut canvas, label, label_place, style);
-    }
-    Texture::new(&canvas)
-}
-
-/// Returns the four parts of a rectangle that lie around another one.
-fn around(inner: Rect, outer: Rect) -> [Rect; 4] {
-    let height = |top: f32, bottom: f32| (bottom - top).max(0.0);
-    [
-        Rect::new(outer.x, outer.y, outer.width, height(outer.y, inner.y)),
-        Rect::new(
-            outer.x,
-            inner.bottom(),
-            outer.width,
-            height(inner.bottom(), outer.bottom()),
-        ),
-        Rect::new(outer.x, inner.y, height(outer.x, inner.x), inner.height),
-        Rect::new(
-            inner.right(),
-            inner.y,
-            height(inner.right(), outer.right()),
-            inner.height,
-        ),
-    ]
+/// Returns the number of the closest place in a direction.
+fn nearest(places: &[Rect], from: Rect, step: Point) -> Option<usize> {
+    let way = |place: &Rect| {
+        let (from, to) = (from.center(), place.center());
+        Point::new(to.x - from.x, to.y - from.y)
+    };
+    let is_ahead = |way: Point| {
+        let ahead = way.x * step.x + way.y * step.y;
+        let aside = (way.x * step.y).abs() + (way.y * step.x).abs();
+        ahead > 0.0 && ahead >= aside / 2.0
+    };
+    let ways = places.iter().map(way).enumerate().filter(|(_, way)| is_ahead(*way));
+    let closest = ways.min_by(|(_, a), (_, b)| a.x.hypot(a.y).total_cmp(&b.x.hypot(b.y)));
+    closest.map(|(index, _)| index)
 }
 
 #[cfg(test)]
@@ -454,86 +531,171 @@ mod tests {
 
     const SCREEN: Rect = Rect::new(0.0, 0.0, 1600.0, 1000.0);
     const OTHER_SCREEN: Rect = Rect::new(1600.0, 0.0, 1280.0, 800.0);
+    const FIRST_AREA: Rect = Rect::new(600.0, 375.0, 400.0, 250.0);
 
     fn chooser() -> Chooser {
-        let windows = vec![
+        let windows = [
             Rect::new(100.0, 100.0, 300.0, 200.0),
             Rect::new(200.0, 150.0, 900.0, 600.0),
+            Rect::new(1700.0, 100.0, 300.0, 200.0),
         ];
-        Chooser::new(vec![SCREEN, OTHER_SCREEN], windows, false, Some(false))
+        Chooser::new(vec![SCREEN, OTHER_SCREEN], &windows, Remembered::default(), Some(false))
+    }
+
+    fn area(chooser: &Chooser) -> Rect {
+        match chooser.choice() {
+            Choice::Area { area, .. } => area,
+            other => panic!("{other:?} is no area"),
+        }
+    }
+
+    fn drag(chooser: &mut Chooser, from: (f32, f32), to: (f32, f32)) {
+        let now = Instant::now();
+        chooser.press(Point::new(from.0, from.1), now);
+        chooser.point_at(Point::new(to.0, to.1), now);
+        chooser.release();
+    }
+
+    fn middle(control: Control) -> Point {
+        let (panel, place) = (panel_place(SCREEN), control.place().center());
+        Point::new(panel.x + place.x, panel.y + place.y)
     }
 
     #[test]
-    fn an_area_is_drawn_moved_and_resized() {
+    fn an_area_is_drawn_moved_and_stretched() {
         let mut chooser = chooser();
-        assert_eq!(chooser.area(), Some(Rect::new(400.0, 250.0, 800.0, 500.0)));
-        chooser.press(Point::new(50.0, 50.0));
-        chooser.release();
+        assert_eq!(area(&chooser), FIRST_AREA);
+        drag(&mut chooser, (50.0, 50.0), (51.0, 50.0));
+        assert_eq!(area(&chooser), FIRST_AREA, "a click changes nothing");
+        drag(&mut chooser, (50.0, 60.0), (150.0, 220.0));
+        assert_eq!(area(&chooser), Rect::new(50.0, 60.0, 100.0, 160.0));
+        drag(&mut chooser, (100.0, 140.0), (0.0, 180.0));
         assert_eq!(
-            chooser.area(),
-            Some(Rect::new(400.0, 250.0, 800.0, 500.0)),
-            "a click changes nothing"
-        );
-        chooser.press(Point::new(50.0, 60.0));
-        chooser.drag(Point::new(10.0, 20.0));
-        assert_eq!(chooser.area(), Some(Rect::new(10.0, 20.0, 40.0, 40.0)));
-        chooser.press(Point::new(30.0, 40.0));
-        chooser.drag(Point::new(0.0, 140.0));
-        assert_eq!(
-            chooser.area(),
-            Some(Rect::new(0.0, 120.0, 40.0, 40.0)),
+            area(&chooser),
+            Rect::new(0.0, 100.0, 100.0, 160.0),
             "it stays on the screen"
         );
-        chooser.press(Point::new(39.0, 121.0));
-        chooser.drag(Point::new(90.0, 100.0));
-        assert_eq!(chooser.area(), Some(Rect::new(0.0, 100.0, 90.0, 60.0)));
+        drag(&mut chooser, (100.0, 180.0), (300.0, 500.0));
+        assert_eq!(
+            area(&chooser),
+            Rect::new(0.0, 100.0, 300.0, 160.0),
+            "a side moves one way"
+        );
+        drag(&mut chooser, (299.0, 101.0), (200.0, 50.0));
+        assert_eq!(
+            area(&chooser),
+            Rect::new(0.0, 50.0, 200.0, 210.0),
+            "a corner moves both ways"
+        );
     }
 
     #[test]
     fn the_picture_can_be_of_another_screen() {
         let mut chooser = chooser();
-        assert_eq!(chooser.screen(), SCREEN);
-        chooser.press(Point::new(1700.0, 50.0));
-        chooser.drag(Point::new(1500.0, 900.0));
-        assert_eq!(chooser.screen(), OTHER_SCREEN);
+        drag(&mut chooser, (1700.0, 50.0), (1500.0, 900.0));
+        let expected = Choice::Area {
+            screen: OTHER_SCREEN,
+            area: Rect::new(1600.0, 50.0, 100.0, 750.0),
+        };
+        assert_eq!(chooser.choice(), expected, "one screen at a time");
+        chooser.key(Keysym::c);
+        assert_eq!(chooser.choice(), Choice::Screen(OTHER_SCREEN));
+        chooser.key(Keysym::Left);
+        assert_eq!(chooser.choice(), Choice::Screen(SCREEN));
+        chooser.key(Keysym::Left);
+        assert_eq!(chooser.choice(), Choice::Screen(SCREEN), "there is none further left");
+    }
+
+    #[test]
+    fn windows_are_shown_apart_and_chosen() {
+        let mut chooser = chooser();
+        chooser.key(Keysym::w);
+        assert_eq!(chooser.choice(), Choice::Window(0));
+        let [first, second, third] = chooser.windows() else {
+            panic!("all windows are shown");
+        };
+        assert!(first.place.right() <= second.place.x || second.place.right() <= first.place.x);
+        assert!(second.place.bottom() < panel_place(SCREEN).y);
+        assert!(OTHER_SCREEN.contains(third.place.center()));
+        let place = second.place.center();
+        chooser.press(place, Instant::now());
         assert_eq!(
-            chooser.area(),
-            Some(Rect::new(1600.0, 50.0, 100.0, 750.0)),
-            "one screen at a time"
+            (chooser.choice(), chooser.hovered_window()),
+            (Choice::Window(1), Some(1))
         );
-        chooser.release();
-        chooser.choose(Mode::Screen);
-        chooser.press(Point::new(5.0, 5.0));
-        assert_eq!((chooser.screen(), chooser.area()), (SCREEN, None));
     }
 
     #[test]
     fn buttons_choose_what_the_picture_shows() {
+        let now = Instant::now();
         let mut chooser = chooser();
-        let bar = bar_place(SCREEN);
-        let middle = |button: BarButton| {
-            let center = button.place().center();
-            Point::new(bar.x + center.x, bar.y + center.y)
-        };
-        chooser.press(middle(BarButton::Mode(Mode::Screen)));
-        assert_eq!(chooser.area(), None);
-        chooser.press(middle(BarButton::Mode(Mode::Window)));
-        chooser.press(Point::new(800.0, 400.0));
-        assert_eq!(chooser.area(), Some(Rect::new(200.0, 150.0, 900.0, 600.0)));
-        chooser.press(middle(BarButton::Pointer));
+        chooser.press(middle(Control::Mode(Mode::Screen)), now);
+        assert_eq!(chooser.choice(), Choice::Screen(SCREEN));
+        chooser.press(middle(Control::Pointer), now);
         assert!(chooser.shows_pointer());
-        chooser.press(middle(BarButton::Video));
-        assert!(chooser.is_video());
-        assert_eq!(chooser.press(middle(BarButton::Shutter)), Pressed::Shutter);
-        let last = BarButton::Shutter.place();
-        assert!(last.right() <= BAR_SIZE.width - BAR_PADDING + TILE_GAP);
+        chooser.press(middle(Control::Video), now);
+        assert_eq!(chooser.is_video(), Some(true));
+        chooser.press(middle(Control::Photo), now);
+        assert_eq!(chooser.is_video(), Some(false));
+        assert_eq!(chooser.press(middle(Control::Shutter), now), Pressed::Shutter);
+        assert_eq!(chooser.press(middle(Control::Close), now), Pressed::Close);
+        let free = panel_place(SCREEN).center();
+        assert_eq!(chooser.press(free, now), Pressed::Nothing);
+        assert_eq!(chooser.choice(), Choice::Screen(SCREEN));
     }
 
     #[test]
-    fn four_sides_fill_the_space_around_an_area() {
-        let (inner, outer) = (Rect::new(10.0, 20.0, 30.0, 40.0), Rect::new(0.0, 0.0, 100.0, 100.0));
-        let surface = |rect: &Rect| rect.width * rect.height;
-        let sides: f32 = around(inner, outer).iter().map(surface).sum();
-        assert_eq!(sides + surface(&inner), surface(&outer));
+    fn a_hint_appears_when_the_pointer_rests() {
+        let start = Instant::now();
+        let mut chooser = chooser();
+        chooser.point_at(middle(Control::Shutter), start);
+        assert_eq!(
+            (chooser.explained(start), chooser.until_hint(start)),
+            (None, Some(HINT_DELAY))
+        );
+        let later = start + HINT_DELAY;
+        chooser.point_at(middle(Control::Shutter), later);
+        assert_eq!(
+            (chooser.explained(later), chooser.until_hint(later)),
+            (Some(Control::Shutter), None)
+        );
+        chooser.point_at(Point::default(), later);
+        assert_eq!(chooser.explained(later + HINT_DELAY), None);
+    }
+
+    #[test]
+    fn the_last_choice_is_remembered_while_it_fits() {
+        let mut first = chooser();
+        drag(&mut first, (50.0, 60.0), (150.0, 220.0));
+        first.key(Keysym::p);
+        let screens = vec![SCREEN];
+        let next = Chooser::new(screens.clone(), &[], first.remembered(), Some(false));
+        assert_eq!(
+            (area(&next), next.shows_pointer()),
+            (Rect::new(50.0, 60.0, 100.0, 160.0), true)
+        );
+        drag(&mut first, (1700.0, 50.0), (1900.0, 300.0));
+        let next = Chooser::new(screens.clone(), &[], first.remembered(), Some(false));
+        assert_eq!(area(&next), FIRST_AREA, "the other screen is gone");
+        first.key(Keysym::w);
+        let next = Chooser::new(screens, &[], first.remembered(), Some(false));
+        assert_eq!(next.choice(), Choice::Screen(SCREEN), "there is no window");
+    }
+
+    #[test]
+    fn the_pointer_shows_what_a_press_does() {
+        let mut chooser = chooser();
+        let mut shape_at = |x: f32, y: f32| {
+            chooser.point_at(Point::new(x, y), Instant::now());
+            chooser.pointer_shape()
+        };
+        assert_eq!(shape_at(10.0, 10.0), CursorIcon::Crosshair);
+        assert_eq!(shape_at(800.0, 500.0), CursorIcon::Move);
+        assert_eq!(shape_at(600.0, 500.0), CursorIcon::EwResize);
+        assert_eq!(shape_at(800.0, 625.0), CursorIcon::NsResize);
+        assert_eq!(shape_at(600.0, 375.0), CursorIcon::NwseResize);
+        assert_eq!(shape_at(1000.0, 375.0), CursorIcon::NeswResize);
+        let button = middle(Control::Shutter);
+        assert_eq!(shape_at(button.x, button.y), CursorIcon::Default);
     }
 }

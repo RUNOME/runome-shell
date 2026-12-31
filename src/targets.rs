@@ -4,8 +4,6 @@ use rdm::messages::PowerAction;
 use rmutter::WindowId;
 use rtk::{Point, Rect};
 
-use crate::session::Ending;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliderKind {
     Volume,
@@ -21,6 +19,21 @@ pub enum SettingsPage {
     Displays,
     Dock,
     Keyboard,
+    Network,
+    Sound,
+    Power,
+}
+
+/// A list that opens inside of the system menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubMenu {
+    /// The ways to leave.
+    Leave,
+    Speaker,
+    Wireless,
+    Bluetooth,
+    Tunnels,
+    PowerMode,
 }
 
 impl SettingsPage {
@@ -33,6 +46,9 @@ impl SettingsPage {
             SettingsPage::Displays => "displays",
             SettingsPage::Dock => "dock",
             SettingsPage::Keyboard => "keyboard",
+            SettingsPage::Network => "network",
+            SettingsPage::Sound => "sound",
+            SettingsPage::Power => "power",
         }
     }
 }
@@ -47,6 +63,8 @@ pub enum Target {
     Surface,
     PreviousMonth,
     NextMonth,
+    /// The date of today, which leads back to its month.
+    Today,
     DarkStyle,
     RotationLock,
     Tiling,
@@ -56,16 +74,26 @@ pub enum Target {
     Wireless,
     Bluetooth,
     PowerMode,
-    /// The button that shows or hides the ways to leave.
-    PowerButton,
+    Wired,
+    /// The tile for connections to other networks.
+    Tunnels,
+    Airplane,
+    KeyboardLight,
+    ScreenshotButton,
     LockButton,
     SettingsButton,
-    /// The arrow of a tile, which opens a page of the settings.
-    SettingsPage(SettingsPage),
-    Suspend,
-    Leave(Ending),
+    /// The charge, which opens the settings for power.
+    BatteryButton,
+    /// The button that opens a list inside of the system menu.
+    SubMenu(SubMenu),
+    /// Everything around an open list.
+    CloseSubMenu,
+    /// A row of the open list, counted from the top.
+    ListRow(usize),
     Notification(u32),
     CloseNotification(u32),
+    /// The arrow that shows all of a message.
+    ExpandNotification(u32),
     /// A button of a message, counted from the left.
     NotificationAction {
         id: u32,
@@ -129,6 +157,17 @@ impl Target {
         )
     }
 
+    /// Returns the message that the part belongs to.
+    pub fn notification(self) -> Option<u32> {
+        match self {
+            Target::Notification(id)
+            | Target::CloseNotification(id)
+            | Target::ExpandNotification(id)
+            | Target::NotificationAction { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
     /// Returns whether the part belongs to a menu, which stays open when it is clicked.
     pub fn is_in_menu(self) -> bool {
         matches!(
@@ -136,6 +175,7 @@ impl Target {
             Target::Surface
                 | Target::PreviousMonth
                 | Target::NextMonth
+                | Target::Today
                 | Target::DarkStyle
                 | Target::RotationLock
                 | Target::Tiling
@@ -145,16 +185,22 @@ impl Target {
                 | Target::Wireless
                 | Target::Bluetooth
                 | Target::PowerMode
-                | Target::PowerButton
+                | Target::Wired
+                | Target::Tunnels
+                | Target::Airplane
+                | Target::KeyboardLight
+                | Target::ScreenshotButton
+                | Target::BatteryButton
+                | Target::SubMenu(_)
+                | Target::CloseSubMenu
+                | Target::ListRow(_)
                 | Target::LockButton
                 | Target::SettingsButton
-                | Target::SettingsPage(_)
-                | Target::Suspend
-                | Target::Leave(_)
                 | Target::Clock
                 | Target::SystemMenu
                 | Target::Notification(_)
                 | Target::CloseNotification(_)
+                | Target::ExpandNotification(_)
                 | Target::NotificationAction { .. }
                 | Target::ClearNotifications
                 | Target::DoNotDisturb

@@ -1,34 +1,33 @@
 //! Draws messages, both alone at the top of the screen and in the list next to the calendar.
 
-use std::collections::HashMap;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use jiff::{Timestamp, Unit};
+use rlibadwaita::Palette;
 use rmutter::Texture;
-use rtk::{Align, Canvas, Rect, Size, TextStyle, Weight, apps::AppSystem};
+use rtk::{Align, Canvas, Color, Rect, Size, TextStyle, Weight, apps::AppSystem};
 
-use super::{Notification, Tray};
+use super::{Notification, Tray, Urgency};
 use crate::{
     layout::PANEL_HEIGHT,
-    painter::{Cached, Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
+    painter::{Cached, Look, Painter, TEXT_SIZE},
     scene::Scene,
     targets::Target,
 };
 
-const BANNER_WIDTH: f32 = 420.0;
+const BANNER_WIDTH: f32 = 513.0;
+/// Space between the panel and the message below it.
+const BANNER_TOP: f32 = 4.0;
 const BANNER_MARGIN: f32 = 8.0;
-const BANNER_BODY_LINES: usize = 4;
-const LIST_BODY_LINES: usize = 2;
-const LIST_SPACING: f32 = 8.0;
-const PADDING: f32 = 12.0;
+const LIST_SPACING: f32 = 12.0;
+/// How many lines of an open message are shown.
+const OPEN_BODY_LINES: usize = 6;
+const PADDING: f32 = 13.0;
 const RADIUS: f32 = 16.0;
-const ICON_SIZE: f32 = 40.0;
-const HEADER_HEIGHT: f32 = 20.0;
-const TITLE_HEIGHT: f32 = 22.0;
-const CLOSE_SIZE: f32 = 24.0;
-const CLOSE_SYMBOL_SIZE: f32 = 12.0;
-const BUTTON_HEIGHT: f32 = 34.0;
-const BUTTON_SPACING: f32 = 8.0;
-const FALLBACK_ICON: &str = "dialog-information";
+const ROUND_BUTTON_SIZE: f32 = 28.0;
 
 #[derive(Clone, Debug, PartialEq)]
 struct CardContent {
@@ -37,14 +36,34 @@ struct CardContent {
     arrived: Timestamp,
     age: String,
     hovered: Option<Target>,
+    form: CardForm,
+}
+
+/// How much of a message is shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CardForm {
+    width: f32,
+    is_open: bool,
     is_banner: bool,
+}
+
+/// The names of the pictures that belong to a message.
+struct Icons<'a> {
+    /// The small symbol next to the name of the program.
+    header: Vec<Cow<'a, str>>,
+    /// The picture beside the text, for messages without a picture of their own.
+    body: Option<&'a str>,
 }
 
 struct CardLayout {
     size: Size,
-    icon: Rect,
+    /// The picture beside the text.
+    picture: Option<Rect>,
+    symbol: Rect,
     header: Rect,
     close: Rect,
+    /// The arrow that opens a message in the list, if there is more to see.
+    expand: Option<Rect>,
     title: Rect,
     body: Rect,
     body_lines: usize,
@@ -74,6 +93,9 @@ impl ListView {
 #[derive(Default)]
 pub struct Cards {
     pictures: HashMap<(u32, bool), Cached<CardContent>>,
+    /// The messages in the list that are shown with all their text and buttons.
+    open: HashSet<u32>,
+    shadow: Cached<(Look, Size)>,
 }
 
 /// Describes how long ago a message came.
@@ -98,37 +120,98 @@ fn body_style(painter: &Painter) -> TextStyle {
     TextStyle::new(TEXT_SIZE, painter.palette().text)
 }
 
-fn card_layout(notification: &Notification, width: f32, body_lines: usize, painter: &mut Painter) -> CardLayout {
-    let icon = Rect::new(PADDING, PADDING, ICON_SIZE, ICON_SIZE);
-    let text_x = icon.right() + PADDING;
+fn icons<'a>(notification: &'a Notification, app_icon: Option<&'a str>) -> Icons<'a> {
+    const FALLBACK_SYMBOL: &str = "dialog-information-symbolic";
+    let own = Some(notification.icon.as_str()).filter(|name| !name.is_empty());
+    let mut header = Vec::new();
+    for name in app_icon.into_iter().chain(own) {
+        if !name.ends_with("-symbolic") {
+            header.push(Cow::Owned(format!("{name}-symbolic")));
+        }
+        header.push(Cow::Borrowed(name));
+    }
+    header.push(Cow::Borrowed(FALLBACK_SYMBOL));
+    Icons {
+        header,
+        // The header shows the icon already unless it belongs to the program.
+        body: own.filter(|name| app_icon.is_some_and(|app_icon| app_icon != *name)),
+    }
+}
+
+fn card_layout(notification: &Notification, has_picture: bool, form: CardForm, painter: &mut Painter) -> CardLayout {
+    const HEADER_CENTER: f32 = 24.0;
+    const HEADER_HEIGHT: f32 = 20.0;
+    const SYMBOL_SIZE: f32 = 16.0;
+    const SYMBOL_SPACING: f32 = 6.0;
+    const PICTURE_SIZE: f32 = 48.0;
+    const PICTURE_TOP: f32 = 46.0;
+    const PICTURE_SPACING: f32 = 12.0;
+    const TITLE_TOP: f32 = 46.0;
+    const TITLE_HEIGHT: f32 = 24.0;
+    const BOTTOM: f32 = 13.0;
+    const ROUND_BUTTON_RIGHT: f32 = 10.0;
+    const ROUND_BUTTON_DISTANCE: f32 = 37.0;
+    const BUTTON_MARGIN: f32 = 11.0;
+    const BUTTON_TOP: f32 = 8.0;
+    const BUTTON_HEIGHT: f32 = 31.0;
+    const BUTTON_SPACING: f32 = 6.0;
+    let width = form.width;
+    let picture = has_picture.then(|| Rect::new(PADDING, PICTURE_TOP, PICTURE_SIZE, PICTURE_SIZE));
+    let text_x = picture.map_or(PADDING, |picture| picture.right() + PICTURE_SPACING);
     let text_width = width - text_x - PADDING;
-    let header = Rect::new(text_x, PADDING, text_width - CLOSE_SIZE, HEADER_HEIGHT);
-    let title = Rect::new(text_x, header.bottom(), text_width, TITLE_HEIGHT);
-    let body_height = if notification.body.is_empty() {
-        0.0
-    } else {
-        let style = body_style(painter);
+    let title = Rect::new(text_x, TITLE_TOP, text_width, TITLE_HEIGHT);
+    let style = body_style(painter);
+    let mut body_height = |lines: usize| {
+        if notification.body.is_empty() {
+            return 0.0;
+        }
         painter
             .text
-            .paragraph_height(&notification.body, style, text_width, body_lines)
+            .paragraph_height(&notification.body, style, text_width, lines)
+    };
+    let (closed_height, open_height) = (body_height(1), body_height(OPEN_BODY_LINES));
+    let button_count = notification.buttons().count();
+    let has_more = open_height > closed_height || button_count > 0;
+    let (body_height, body_lines) = if form.is_open {
+        (open_height, OPEN_BODY_LINES)
+    } else {
+        (closed_height, 1)
     };
     let body = Rect::new(text_x, title.bottom(), text_width, body_height);
-    let content_bottom = body.bottom().max(icon.bottom());
-    let count = notification.buttons().count();
-    let row_width = width - PADDING * 2.0;
-    let button_width = (row_width + BUTTON_SPACING) / count.max(1) as f32 - BUTTON_SPACING;
-    let buttons: Vec<Rect> = (0..count)
+    let content_bottom = body.bottom().max(picture.map_or(0.0, |picture| picture.bottom()));
+    let shown_buttons = if form.is_open { button_count } else { 0 };
+    let row_width = width - BUTTON_MARGIN * 2.0;
+    let button_width = (row_width + BUTTON_SPACING) / shown_buttons.max(1) as f32 - BUTTON_SPACING;
+    let buttons: Vec<Rect> = (0..shown_buttons)
         .map(|index| {
-            let x = PADDING + index as f32 * (button_width + BUTTON_SPACING);
-            Rect::new(x, content_bottom + PADDING, button_width, BUTTON_HEIGHT)
+            let x = BUTTON_MARGIN + index as f32 * (button_width + BUTTON_SPACING);
+            Rect::new(x, content_bottom + BUTTON_TOP, button_width, BUTTON_HEIGHT)
         })
         .collect();
-    let bottom = buttons.first().map_or(content_bottom, Rect::bottom);
+    let height = match buttons.first() {
+        Some(button) => button.bottom() + BUTTON_MARGIN,
+        None => content_bottom + BOTTOM,
+    };
+    let close_x = width - ROUND_BUTTON_RIGHT - ROUND_BUTTON_SIZE;
+    let round = |x: f32| {
+        let y = HEADER_CENTER - ROUND_BUTTON_SIZE / 2.0;
+        Rect::new(x, y, ROUND_BUTTON_SIZE, ROUND_BUTTON_SIZE)
+    };
+    let expand = (has_more && !form.is_banner).then(|| round(close_x - ROUND_BUTTON_DISTANCE));
+    let header_x = PADDING + SYMBOL_SIZE + SYMBOL_SPACING;
+    let header_end = expand.map_or(close_x, |expand| expand.x) - SYMBOL_SPACING;
     CardLayout {
-        size: Size::new(width, bottom + PADDING),
-        icon,
-        header,
-        close: Rect::new(width - PADDING - CLOSE_SIZE, PADDING - 2.0, CLOSE_SIZE, CLOSE_SIZE),
+        size: Size::new(width, height),
+        picture,
+        symbol: Rect::new(PADDING, HEADER_CENTER - SYMBOL_SIZE / 2.0, SYMBOL_SIZE, SYMBOL_SIZE),
+        header: Rect::new(
+            header_x,
+            HEADER_CENTER - HEADER_HEIGHT / 2.0,
+            header_end - header_x,
+            HEADER_HEIGHT,
+        ),
+        close: round(close_x),
+        expand,
         title,
         body,
         body_lines,
@@ -136,10 +219,10 @@ fn card_layout(notification: &Notification, width: f32, body_lines: usize, paint
     }
 }
 
-fn draw_icon(
+fn draw_picture(
     canvas: &mut Canvas,
     notification: &Notification,
-    app_icon: Option<&str>,
+    icon: Option<&str>,
     rect: Rect,
     painter: &mut Painter,
 ) {
@@ -151,111 +234,182 @@ fn draw_icon(
             let size = Size::new(width * factor, height * factor);
             canvas.draw_picture(image, Rect::centered_at(rect.center(), size));
         }
-        None => {
-            let mut names = vec![notification.icon.as_str()];
-            names.extend(app_icon);
-            names.push(FALLBACK_ICON);
-            painter.icon(canvas, &names, rect);
-        }
+        None => painter.icon(canvas, icon.as_slice(), rect),
     }
+}
+
+/// Draws the symbol and the name of the program with the age of the message.
+fn draw_header(
+    canvas: &mut Canvas,
+    notification: &Notification,
+    age: &str,
+    (icons, places): (&Icons, &CardLayout),
+    painter: &mut Painter,
+) {
+    const AGE_SPACING: f32 = 7.0;
+    const AGE_TEXT_SIZE: f32 = 12.0;
+    const TEXT_SHARE: f32 = 0.55;
+    let palette = painter.palette();
+    let color = card_color(&palette).mix(palette.text, TEXT_SHARE);
+    painter.first_symbol(canvas, &icons.header, places.symbol, color);
+    let name_style = TextStyle::new(TEXT_SIZE, color).weight(Weight::Bold);
+    let name = notification.app_name.trim();
+    let name_width = match name {
+        "" => 0.0,
+        name => painter.text.measure(name, name_style).width.ceil() + AGE_SPACING,
+    };
+    painter.text.draw(canvas, name, places.header, name_style);
+    let age_x = places.header.x + name_width.min(places.header.width);
+    let age_place = Rect {
+        x: age_x,
+        width: places.header.right() - age_x,
+        ..places.header
+    };
+    painter
+        .text
+        .draw(canvas, age, age_place, TextStyle::new(AGE_TEXT_SIZE, color));
+}
+
+/// Returns the color of a message, which stands out from the menu behind the list.
+fn card_color(palette: &Palette) -> Color {
+    const TEXT_SHARE: f32 = 0.15;
+    palette.popover.mix(palette.text, TEXT_SHARE)
 }
 
 fn draw_card(
     notification: &Notification,
-    app_icon: Option<&str>,
+    icons: &Icons,
     content: &CardContent,
     places: &CardLayout,
     painter: &mut Painter,
 ) -> Texture {
+    const HOVERED_SHARE: f32 = 0.04;
+    const BUTTON_SHARE: f32 = 0.15;
+    const HOVERED_BUTTON_SHARE: f32 = 0.25;
+    const BUTTON_RADIUS: f32 = 9.0;
+    const SYMBOL_SIZE: f32 = 14.0;
     let palette = painter.palette();
-    let whole = Rect::from_size(places.size);
-    let mut canvas = if content.is_banner {
-        painter.popover(places.size, RADIUS)
+    let color = card_color(&palette);
+    let mut canvas = painter.canvas(places.size);
+    let is_hovered = content.hovered == Some(Target::Notification(notification.id));
+    let shown_color = if is_hovered && !content.form.is_banner {
+        color.mix(palette.text, HOVERED_SHARE)
     } else {
-        let mut canvas = painter.canvas(places.size);
-        canvas.fill_rounded(whole, RADIUS, palette.control);
-        canvas
+        color
     };
-    if content.hovered == Some(Target::Notification(notification.id)) {
-        canvas.fill_rounded(whole, RADIUS, palette.control);
+    canvas.fill_rounded(Rect::from_size(places.size), RADIUS, shown_color);
+    draw_header(&mut canvas, notification, &content.age, (icons, places), painter);
+    if let Some(place) = places.picture {
+        draw_picture(&mut canvas, notification, icons.body, place, painter);
     }
-    draw_icon(&mut canvas, notification, app_icon, places.icon, painter);
-    let header = format!("{}  {}", notification.app_name, content.age);
-    let small = TextStyle::new(SMALL_TEXT_SIZE, palette.dim_text);
-    painter.text.draw(&mut canvas, header.trim(), places.header, small);
-    let title_style = body_style(painter).weight(Weight::Bold);
-    painter
-        .text
-        .draw(&mut canvas, &notification.title, places.title, title_style);
     let style = body_style(painter);
+    painter.text.draw(
+        &mut canvas,
+        &notification.title,
+        places.title,
+        style.weight(Weight::Bold),
+    );
     painter
         .text
         .draw_paragraph(&mut canvas, &notification.body, places.body, style, places.body_lines);
 
-    let is_close_hovered = content.hovered == Some(Target::CloseNotification(notification.id));
-    if is_close_hovered {
-        canvas.fill_rounded(places.close, CLOSE_SIZE / 2.0, palette.control_hover);
+    let button_color = |target: Target| {
+        let share = if content.hovered == Some(target) {
+            HOVERED_BUTTON_SHARE
+        } else {
+            BUTTON_SHARE
+        };
+        color.mix(palette.text, share)
+    };
+    let expand_symbol = if content.form.is_open {
+        "pan-up-symbolic"
+    } else {
+        "pan-down-symbolic"
+    };
+    let round_buttons = [
+        (
+            Some(places.close),
+            "window-close-symbolic",
+            Target::CloseNotification(notification.id),
+        ),
+        (
+            places.expand,
+            expand_symbol,
+            Target::ExpandNotification(notification.id),
+        ),
+    ];
+    for (place, symbol, target) in round_buttons {
+        let Some(place) = place else {
+            continue;
+        };
+        canvas.fill_circle(place.center(), ROUND_BUTTON_SIZE / 2.0, button_color(target));
+        let symbol_place = Rect::centered_at(place.center(), Size::new(SYMBOL_SIZE, SYMBOL_SIZE));
+        painter.symbol(&mut canvas, symbol, symbol_place, palette.text);
     }
-    let close = Rect::centered_at(places.close.center(), Size::new(CLOSE_SYMBOL_SIZE, CLOSE_SYMBOL_SIZE));
-    painter.symbol(&mut canvas, "window-close-symbolic", close, palette.text);
-
     for (index, (action, rect)) in notification.buttons().zip(&places.buttons).enumerate() {
         let target = Target::NotificationAction {
             id: notification.id,
             index,
         };
-        let color = if content.hovered == Some(target) {
-            palette.control_hover
-        } else {
-            palette.control
-        };
-        canvas.fill_rounded(*rect, BUTTON_HEIGHT / 2.0, color);
-        let style = body_style(painter).weight(Weight::Bold).align(Align::Center);
+        canvas.fill_rounded(*rect, BUTTON_RADIUS, button_color(target));
+        let style = style.weight(Weight::Bold).align(Align::Center);
         painter.text.draw(&mut canvas, &action.label, *rect, style);
     }
     Texture::new(&canvas)
 }
 
 impl Cards {
-    /// Forgets the pictures of messages that are gone.
+    /// Forgets the messages that are gone.
     pub fn keep(&mut self, tray: &Tray) {
         self.pictures.retain(|(id, _), _| tray.find(*id).is_some());
+        self.open.retain(|id| tray.find(*id).is_some());
     }
 
-    fn picture(
+    /// Shows all of a message in the list, or only its beginning again.
+    pub fn toggle(&mut self, id: u32) {
+        if !self.open.remove(&id) {
+            self.open.insert(id);
+        }
+    }
+
+    pub fn is_open(&self, id: u32) -> bool {
+        self.open.contains(&id)
+    }
+
+    /// Returns the picture of a message with the places of its parts.
+    fn paint(
         &mut self,
         notification: &Notification,
         apps: &AppSystem,
-        places: &CardLayout,
-        hovered: Option<Target>,
-        is_banner: bool,
+        (form, hovered): (CardForm, Option<Target>),
         painter: &mut Painter,
-    ) -> Texture {
+    ) -> (Texture, CardLayout) {
         let id = notification.id;
-        let is_ours = |target: &Target| {
-            matches!(target, Target::Notification(other) | Target::CloseNotification(other) if *other == id)
-                || matches!(target, Target::NotificationAction { id: other, .. } if *other == id)
-        };
+        let app = notification.app_id.as_deref().and_then(|app_id| apps.of_window(app_id));
+        let app_icon = app.map(|index| apps.apps()[index].icon.as_str());
+        let icons = icons(notification, app_icon);
+        let has_picture = notification.image.is_some() || icons.body.is_some();
+        let places = card_layout(notification, has_picture, form, painter);
         let content = CardContent {
             look: painter.look,
             arrived: notification.arrived,
             age: age(notification.arrived, Timestamp::now()),
-            hovered: hovered.filter(is_ours),
-            is_banner,
+            hovered: hovered.filter(|target| target.notification() == Some(id)),
+            form,
         };
-        let app = notification.app_id.as_deref().and_then(|app_id| apps.of_window(app_id));
-        let app_icon = app.map(|index| apps.apps()[index].icon.as_str());
-        self.pictures
-            .entry((id, is_banner))
-            .or_default()
-            .get(content, |content| {
-                draw_card(notification, app_icon, content, places, painter)
-            })
+        let cache = self.pictures.entry((id, form.is_banner)).or_default();
+        let texture = cache.get(content, |content| {
+            draw_card(notification, &icons, content, &places, painter)
+        });
+        (texture, places)
     }
 
     fn add_targets(notification: &Notification, places: &CardLayout, rect: Rect, scene: &mut Scene) {
         let id = notification.id;
         scene.target(places.close.translated(rect.x, rect.y), Target::CloseNotification(id));
+        if let Some(expand) = places.expand {
+            scene.target(expand.translated(rect.x, rect.y), Target::ExpandNotification(id));
+        }
         for (index, button) in places.buttons.iter().enumerate() {
             let target = Target::NotificationAction { id, index };
             scene.target(button.translated(rect.x, rect.y), target);
@@ -272,17 +426,40 @@ impl Cards {
         painter: &mut Painter,
         scene: &mut Scene,
     ) {
+        const SHADOW_SIZE: f32 = 6.0;
+        const SHADOW_OPACITY: f32 = 0.05;
+        const SHADOW_STEPS: u8 = 3;
         let width = BANNER_WIDTH.min(screen.width - BANNER_MARGIN * 2.0);
-        let places = card_layout(notification, width, BANNER_BODY_LINES, painter);
-        let texture = self.picture(notification, apps, &places, hovered, true, painter);
+        let is_hovered = hovered.and_then(Target::notification) == Some(notification.id);
+        let form = CardForm {
+            width,
+            is_open: is_hovered || notification.urgency == Urgency::Critical,
+            is_banner: true,
+        };
+        let (texture, places) = self.paint(notification, apps, (form, hovered), painter);
         let hidden = (1.0 - progress) * places.size.height;
         let rect = Rect::new(
             ((screen.width - width) / 2.0).round(),
-            PANEL_HEIGHT + BANNER_MARGIN - hidden,
+            PANEL_HEIGHT + BANNER_TOP - hidden,
             places.size.width,
             places.size.height,
         );
         scene.picture(&texture, rect, progress);
+        let shadow_place = rect.inset(-SHADOW_SIZE);
+        let shadow = self.shadow.get((painter.look, shadow_place.size()), |(_, size)| {
+            let mut canvas = painter.canvas(*size);
+            for step in 0..SHADOW_STEPS {
+                let inset = SHADOW_SIZE * f32::from(step) / f32::from(SHADOW_STEPS);
+                let ring = Rect::from_size(*size).inset(inset);
+                canvas.fill_rounded(
+                    ring,
+                    RADIUS + SHADOW_SIZE - inset,
+                    Color::BLACK.with_opacity(SHADOW_OPACITY),
+                );
+            }
+            Texture::new(&canvas)
+        });
+        scene.picture(&shadow, shadow_place, progress);
         Self::add_targets(notification, &places, rect, scene);
     }
 
@@ -302,11 +479,15 @@ impl Cards {
             .iter()
             .skip(view.first.min(count.saturating_sub(1)))
         {
-            let places = card_layout(notification, area.width, LIST_BODY_LINES, painter);
+            let form = CardForm {
+                width: area.width,
+                is_open: self.is_open(notification.id),
+                is_banner: false,
+            };
+            let (texture, places) = self.paint(notification, apps, (form, hovered), painter);
             if y + places.size.height > area.bottom() {
                 break;
             }
-            let texture = self.picture(notification, apps, &places, hovered, false, painter);
             let rect = Rect::new(area.x, y.round(), places.size.width, places.size.height);
             scene.picture(&texture, rect, 1.0);
             Self::add_targets(notification, &places, rect, scene);

@@ -14,7 +14,7 @@ use crate::{
     dialog_parts::Spoken,
     panel::clock_text,
     system_menu::slider_name,
-    targets::{SliderKind, Target},
+    targets::{SliderKind, SubMenu, Target},
 };
 
 const TITLE: &str = "Desktop";
@@ -52,6 +52,17 @@ impl Words {
             detail: self.detail,
             place,
         }
+    }
+}
+
+fn list_name(list: SubMenu) -> &'static str {
+    match list {
+        SubMenu::Leave => "Power Off Menu",
+        SubMenu::Speaker => "Sound Outputs",
+        SubMenu::Wireless => "Wi-Fi Networks",
+        SubMenu::Bluetooth => "Bluetooth Devices",
+        SubMenu::Tunnels => "VPNs",
+        SubMenu::PowerMode => "Power Modes",
     }
 }
 
@@ -301,18 +312,18 @@ impl RunomeShell {
         let button = match target {
             Target::PreviousMonth => "Previous Month",
             Target::NextMonth => "Next Month",
-            Target::PowerButton => "Power",
+            Target::Today => "Go to Today",
+            Target::ScreenshotButton => "Take Screenshot",
+            Target::BatteryButton => return Some(Words::button(self.spoken_battery())),
+            Target::SubMenu(list) => list_name(list),
+            Target::CloseSubMenu => "Close List",
+            Target::ListRow(row) => {
+                let (name, is_chosen) = self.system_menu.row(row)?;
+                return Some(Words::new(PartKind::MenuItem, name).with_detail(if is_chosen { "On" } else { "" }));
+            }
             Target::LockButton => "Lock",
             Target::SettingsButton => "Settings",
-            Target::Suspend => "Suspend",
-            Target::Leave(ending) => ending.name(),
             Target::ClearNotifications => "Clear All Messages",
-            Target::DoNotDisturb => {
-                return Some(Words::new(
-                    PartKind::Switch(self.tray.is_do_not_disturb),
-                    "Do Not Disturb",
-                ));
-            }
             Target::Notification(id) => {
                 let message = self.tray.find(id)?;
                 return Some(Words::button(&message.title).with_detail(&message.body));
@@ -320,10 +331,16 @@ impl RunomeShell {
             Target::CloseNotification(id) => {
                 return Some(Words::button(format!("Dismiss {}", self.tray.find(id)?.title)));
             }
+            Target::ExpandNotification(id) => {
+                return Some(Words::button(if self.cards.is_open(id) {
+                    "Show Less"
+                } else {
+                    "Show More"
+                }));
+            }
             Target::NotificationAction { id, index } => {
                 return Some(Words::button(&self.tray.find(id)?.buttons().nth(index)?.label));
             }
-            Target::SettingsPage(page) => return Some(Words::button(format!("Settings for {}", page.argument()))),
             Target::MuteSpeaker | Target::Slider(_) => return self.slider_words(target),
             _ => return self.tile_words(target),
         };

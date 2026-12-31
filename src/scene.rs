@@ -18,7 +18,11 @@ impl Scene {
     }
 
     pub fn window(&mut self, id: WindowId, rect: Rect) {
-        self.actors.push(Actor::Window { id, rect, opacity: 1.0 });
+        self.faded_window(id, rect, 1.0);
+    }
+
+    pub fn faded_window(&mut self, id: WindowId, rect: Rect, opacity: f32) {
+        self.actors.push(Actor::Window { id, rect, opacity });
     }
 
     /// Moves everything, such as to where another screen starts.

@@ -68,15 +68,32 @@ fn cut(picture: Picture, area: Option<Rect>) -> Picture {
         height_px: bottom - top,
         area: picture.area,
         scale: picture.scale,
+        is_opaque: picture.is_opaque,
         pixels_rgba: rows.flat_map(|row| &row[columns.clone()]).copied().collect(),
     }
 }
 
+/// Returns pixels whose colors do not get darker the more see-through they are, which is how files keep them.
+fn without_premultiplying(pixels_rgba: &[u8]) -> Vec<u8> {
+    let (pixels, _) = pixels_rgba.as_chunks::<PIXEL_BYTES>();
+    let plain = pixels.iter().flat_map(|[red, green, blue, opacity]| {
+        let full = |part: u8| match *opacity {
+            0 => 0,
+            opacity => (u32::from(part) * u32::from(u8::MAX) / u32::from(opacity)).min(u32::from(u8::MAX)) as u8,
+        };
+        [full(*red), full(*green), full(*blue), *opacity]
+    });
+    plain.collect()
+}
+
 fn save(picture: Picture, area: Option<Rect>) -> io::Result<Saved> {
     let mut picture = cut(picture, area);
-    // The desktop has nothing behind it, so no part of the picture is see-through.
-    for [_, _, _, opacity] in picture.pixels_rgba.as_chunks_mut::<PIXEL_BYTES>().0 {
-        *opacity = u8::MAX;
+    if picture.is_opaque {
+        for [_, _, _, opacity] in picture.pixels_rgba.as_chunks_mut::<PIXEL_BYTES>().0 {
+            *opacity = u8::MAX;
+        }
+    } else {
+        picture.pixels_rgba = without_premultiplying(&picture.pixels_rgba);
     }
     let png = encode_png(&picture.pixels_rgba, picture.width_px, picture.height_px).map_err(io::Error::other)?;
     let folder = user_folder("XDG_PICTURES_DIR", "Pictures")?.join("Screenshots");
@@ -108,6 +125,13 @@ impl Saver {
         });
         if let Err(error) = started {
             error!(%error, "A picture of the screen could not be saved");
+        }
+    }
+
+    /// Reports why there is no picture.
+    pub fn refuse(&self, reason: &'static str, waker: Waker) {
+        if self.sender.send(Err(io::Error::other(reason))).is_ok() {
+            waker.wake();
         }
     }
 
@@ -161,15 +185,9 @@ pub fn notification(result: &mut io::Result<Saved>) -> Notification {
                 key: DEFAULT_ACTION.to_owned(),
                 label: String::new(),
             });
-            let name = saved
-                .file
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
             (
-                "Screenshot Saved",
-                format!("{name} is in Pictures and on the clipboard."),
+                "Screenshot Captured",
+                "You can paste the image from the clipboard".to_owned(),
                 saved.preview.take(),
             )
         }
@@ -177,7 +195,7 @@ pub fn notification(result: &mut io::Result<Saved>) -> Notification {
     };
     Notification {
         id: NOTIFICATION_ID,
-        app_name: "Screenshot".to_owned(),
+        app_name: "Screen Capture".to_owned(),
         app_id: None,
         icon: "applets-screenshooter".to_owned(),
         image: image.map(Arc::new),
@@ -207,6 +225,7 @@ mod tests {
             scale,
             width_px,
             height_px,
+            is_opaque: true,
             pixels_rgba: (0..count).flat_map(|number| [number; 4]).collect(),
         }
     }
@@ -224,6 +243,13 @@ mod tests {
         assert_eq!((part.width_px, part.height_px), (4, 2));
         let nothing = cut(numbered(4, 4, 1.0), Some(Rect::new(START + 9.0, 9.0, 1.0, 1.0)));
         assert_eq!(nothing, numbered(4, 4, 1.0));
+    }
+
+    #[test]
+    fn see_through_colors_keep_their_brightness() {
+        let pixels = [[100, 50, 0, 100], [8, 8, 8, 0], [1, 2, 3, 255]].concat();
+        let plain = [[255, 127, 0, 100], [0, 0, 0, 0], [1, 2, 3, 255]].concat();
+        assert_eq!(without_premultiplying(&pixels), plain);
     }
 
     #[test]

@@ -6,17 +6,17 @@ mod spoken;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, mpsc::channel},
     time::{Duration, Instant},
 };
 
 use jiff::{ToSpan, ZonedDateTime, civil::Date};
 use rlibadwaita::{Accent, ColorScheme, animation::set_reduced_motion};
 use rmutter::{
-    Actor, Compositor, Finger, Insets, KeyPress, KeyRepeat, KeyReport, Keysym, LaunchKey, Logical, MediaKey, MenuPlace,
-    MouseButton, MousePreferences, Picture, PicturePart, Preferences, Rectangle, ScreenMode, ScreenPreference,
-    ScreenSide, ScreenTurn, Shell, ShellAction, Swipe, SwipeAxis, Texture, TitleBar, TouchpadPreferences, TypedText,
-    WindowId,
+    Actor, Compositor, CursorIcon, Finger, Insets, KeyPress, KeyRepeat, KeyReport, Keysym, LaunchKey, Logical,
+    MediaKey, MenuPlace, MouseButton, MousePreferences, Picture, PicturePart, Preferences, Rectangle, ScreenMode,
+    ScreenPreference, ScreenSide, ScreenTurn, Shell, ShellAction, Swipe, SwipeAxis, Texture, TitleBar,
+    TouchpadPreferences, TypedText, WindowId,
 };
 use rtk::{
     IconLoader, Point, Rect, Size,
@@ -26,7 +26,16 @@ use rtk::{
 };
 use runome_settings_daemon::{
     AppFolder, Settings,
-    client::{SettingsLink, awake::AwakeState, bluetooth::BluetoothRequest},
+    client::{
+        ServiceLink, SettingsLink,
+        awake::AwakeState,
+        bluetooth::BluetoothRequest,
+        pairing::PairingDesk,
+        sound::Direction,
+        tunnels::{Tunnel, TunnelRequest},
+        wifi::{Network, WifiRequest},
+        wired::WiredRequest,
+    },
     screens::{ScreenSettings, Side, Turn},
     settings::{MAX_POINTER_SPEED, layout_parts},
 };
@@ -66,8 +75,8 @@ use crate::{
     status::Status,
     swipe::{Moved, SwipeState},
     switcher::{Choice, ItemPicture, Switcher, SwitcherItem},
-    system_menu::{self, Switches, SystemContent, SystemMenu, power_items, slider_level},
-    targets::{SettingsPage, SliderKind, Target, Targets},
+    system_menu::{self, RowAction, Switches, SystemContent, SystemMenu, slider_level},
+    targets::{SettingsPage, SliderKind, SubMenu, Target, Targets},
     title_bars::TitleBars,
     unlock::Unlocker,
     until_next_minute,
@@ -132,7 +141,8 @@ pub struct RunomeShell {
     swipe: Option<SwipeState>,
     menu: Option<Menu>,
     /// Whether the system menu shows the ways to leave.
-    is_power_open: bool,
+    /// The list that is open inside of the system menu.
+    sub_menu: Option<SubMenu>,
     /// The question that waits for an answer.
     dialog: Option<EndDialog>,
     dialog_picture: EndDialogPicture,
@@ -312,7 +322,7 @@ impl RunomeShell {
             grabbed_at: None,
             swipe: None,
             menu: None,
-            is_power_open: false,
+            sub_menu: None,
             dialog: None,
             dialog_picture: EndDialogPicture::default(),
             permissions: None,
@@ -361,21 +371,19 @@ impl RunomeShell {
     }
 
     fn system_content(&self) -> SystemContent {
-        let power_items = if self.is_power_open {
-            power_items(self.session.is_some())
-        } else {
-            &[]
-        };
+        let devices = self.devices.as_ref();
         let has_settings = self.apps.position(SETTINGS_APP).is_some();
         SystemContent {
             look: self.painter.look,
             battery: self.status.battery,
             hovered: self.hovered.filter(|target| target.is_in_menu()),
-            power_items,
             can_lock: self.unlocker.is_some(),
             has_settings,
-            sliders: self.devices.as_ref().map(system_menu::sliders).unwrap_or_default(),
-            tiles: system_menu::tiles(self.devices.as_ref(), self.switches(), has_settings),
+            sliders: devices.map(system_menu::sliders).unwrap_or_default(),
+            tiles: system_menu::tiles(devices, self.switches()),
+            list: self
+                .sub_menu
+                .and_then(|kind| system_menu::list(kind, devices, self.session.is_some(), has_settings)),
         }
     }
 
@@ -386,6 +394,7 @@ impl RunomeShell {
             has_night_light: settings.is_some_and(|settings| settings.has_night_light),
             is_rotation_locked: settings.is_some_and(|settings| settings.is_rotation_locked),
             tiles_windows: settings.is_some_and(|settings| settings.tiles_windows),
+            is_do_not_disturb: self.tray.is_do_not_disturb,
         }
     }
 
@@ -585,8 +594,112 @@ impl RunomeShell {
                     devices.power_mode.request(mode);
                 }
             }
+            Target::Wired => {
+                let state = devices.wired.state();
+                let connected = state.devices.iter().find(|device| device.is_connected).cloned();
+                let waiting = state.devices.iter().find(|device| device.has_cable).cloned();
+                match (connected, waiting) {
+                    (Some(device), _) => devices.wired.request(WiredRequest::Disconnect(device)),
+                    (None, Some(device)) => devices.wired.request(WiredRequest::Connect(device)),
+                    (None, None) => {}
+                }
+            }
+            Target::Tunnels => {
+                let tunnels = devices.tunnels.state().clone();
+                let running: Vec<Tunnel> = tunnels.iter().filter(|tunnel| tunnel.is_on()).cloned().collect();
+                if let Some(first) = tunnels.into_iter().next().filter(|_| running.is_empty()) {
+                    devices.tunnels.request(TunnelRequest::Switch(first, true));
+                }
+                for tunnel in running {
+                    devices.tunnels.request(TunnelRequest::Switch(tunnel, false));
+                }
+            }
+            Target::Airplane => devices.airplane.toggle(),
+            Target::KeyboardLight => devices.keyboard_light.toggle(),
             _ => {}
         }
+    }
+
+    /// Opens a list inside of the system menu, or closes the one that is open.
+    fn open_list(&mut self, compositor: &Compositor, list: Option<SubMenu>) {
+        self.sub_menu = list;
+        let Some(devices) = &mut self.devices else {
+            return;
+        };
+        devices.wifi = None;
+        if list != Some(SubMenu::Wireless) {
+            return;
+        }
+        let waker = compositor.waker();
+        match ServiceLink::start(move || waker.wake()) {
+            Ok(mut wifi) => {
+                wifi.request(WifiRequest::Search);
+                devices.wifi = Some(wifi);
+            }
+            Err(error) => warn!(%error, "The networks cannot be listed"),
+        }
+    }
+
+    /// Does what a row of the open list says.
+    fn choose_in_list(&mut self, compositor: &mut Compositor, row: usize) {
+        let Some(choice) = self.system_menu.action(row).cloned() else {
+            return;
+        };
+        match choice {
+            RowAction::Suspend => {
+                self.menu = None;
+                self.sleep();
+            }
+            RowAction::Leave(ending) => self.ask_to_leave(ending),
+            RowAction::Settings(page) => self.open_settings_page(compositor, page),
+            RowAction::Network(network) => self.join_network(compositor, network),
+            RowAction::Speaker(speaker) => {
+                if let Some(devices) = &mut self.devices {
+                    devices.sound.use_device(Direction::Output, &speaker);
+                }
+            }
+            RowAction::Device(device) => {
+                if let Some(devices) = &mut self.devices {
+                    let request = if device.is_connected {
+                        BluetoothRequest::Disconnect(device)
+                    } else {
+                        // Devices in the list are paired already and ask nothing.
+                        BluetoothRequest::Connect(device, PairingDesk::new(channel().0, || {}))
+                    };
+                    devices.bluetooth.request(request);
+                }
+            }
+            RowAction::Tunnel(tunnel) => {
+                if let Some(devices) = &mut self.devices {
+                    let is_on = tunnel.is_on();
+                    devices.tunnels.request(TunnelRequest::Switch(tunnel, !is_on));
+                }
+            }
+            RowAction::PowerMode(mode) => {
+                if let Some(devices) = &mut self.devices {
+                    devices.power_mode.request(mode);
+                }
+            }
+        }
+    }
+
+    /// Joins a network, or leaves the one in use.
+    fn join_network(&mut self, compositor: &mut Compositor, network: Network) {
+        let needs_login = network.protection.needs_login() && !network.is_known;
+        if needs_login {
+            // The settings ask for the password.
+            let page = SettingsPage::Wireless.argument().to_owned();
+            self.open_settings_with(compositor, [page, network.name]);
+            return;
+        }
+        let Some(wifi) = self.devices.as_mut().and_then(|devices| devices.wifi.as_mut()) else {
+            return;
+        };
+        wifi.request(if network.is_connected {
+            WifiRequest::Disconnect
+        } else {
+            WifiRequest::Connect(network, None)
+        });
     }
 
     /// Changes the style at once and asks the settings to remember it.
@@ -760,12 +873,11 @@ impl RunomeShell {
         }
         match part {
             PicturePart::Chosen => self.screenshots.ask(compositor, self.pointer, false),
-            PicturePart::Screen => self.screenshots.take_for_user(compositor, None, self.pointer),
-            PicturePart::ActiveWindow => {
-                let window = compositor.focused_window().and_then(|id| compositor.window(id));
-                let area = window.map(|managed| to_rect(compositor.place_of(managed)));
-                self.screenshots.take_for_user(compositor, area, self.pointer);
-            }
+            PicturePart::Screen => self.screenshots.take_screen(compositor, self.pointer),
+            PicturePart::ActiveWindow => match compositor.focused_window() {
+                Some(window) => self.screenshots.take_window(compositor, window),
+                None => self.screenshots.take_screen(compositor, self.pointer),
+            },
         }
     }
 
@@ -804,7 +916,7 @@ impl RunomeShell {
         }
     }
 
-    fn record_screen(&mut self, compositor: &Compositor) {
+    fn record_screen(&mut self, compositor: &mut Compositor) {
         if self.recorder.length(Instant::now()).is_some() {
             self.recorder.stop();
         } else if self.lock_screen.is_none() {
@@ -821,6 +933,10 @@ impl RunomeShell {
 
     /// Opens one page of the settings in place of an open settings window.
     fn open_settings_page(&mut self, compositor: &mut Compositor, page: SettingsPage) {
+        self.open_settings_with(compositor, [page.argument().to_owned()]);
+    }
+
+    fn open_settings_with(&mut self, compositor: &mut Compositor, arguments: impl IntoIterator<Item = String>) {
         self.menu = None;
         let Some(app) = self.apps.position(SETTINGS_APP) else {
             return;
@@ -829,7 +945,7 @@ impl RunomeShell {
             compositor.close_window(old);
         }
         let mut command = self.apps.apps()[app].command();
-        command.push(page.argument().to_owned());
+        command.extend(arguments);
         compositor.launch(&command);
         self.overview.hide();
     }
@@ -925,11 +1041,10 @@ impl RunomeShell {
                     hovered: hovered.filter(|target| {
                         matches!(
                             target,
-                            Target::PreviousMonth | Target::NextMonth | Target::ClearNotifications
+                            Target::PreviousMonth | Target::NextMonth | Target::Today | Target::ClearNotifications
                         )
                     }),
                     has_messages: !self.tray.notifications().is_empty(),
-                    is_do_not_disturb: self.tray.is_do_not_disturb,
                 };
                 self.menus
                     .paint_calendar(content, places.clock, width, &mut self.painter, scene);
@@ -1014,14 +1129,8 @@ impl RunomeShell {
         if self.menu == Some(Menu::Calendar) {
             self.tray.list_seen();
         }
-        let hovered = match self.hovered {
-            Some(Target::Notification(id) | Target::CloseNotification(id) | Target::NotificationAction { id, .. }) => {
-                Some(id)
-            }
-            _ => None,
-        };
         let around = notifications::Surroundings {
-            hovered,
+            hovered: self.hovered.and_then(Target::notification),
             is_covered: self.menu.is_some() || self.dialog.is_some() || self.lock_screen.is_some(),
             is_quiet: compositor.has_fullscreen_window(),
         };
@@ -1140,7 +1249,7 @@ impl RunomeShell {
         }
         self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
         self.month = ZonedDateTime::now().date();
-        self.is_power_open = false;
+        self.sub_menu = None;
     }
 
     fn toggle_overview(&mut self, target: f32) {
@@ -1420,10 +1529,7 @@ impl RunomeShell {
                     compositor.close_window(id);
                 }
             }
-            MenuCommand::TakePicture(id) => {
-                let area = compositor.window(id).map(|window| to_rect(compositor.place_of(window)));
-                self.screenshots.take_for_user(compositor, area, self.pointer);
-            }
+            MenuCommand::TakePicture(id) => self.screenshots.take_window(compositor, id),
             MenuCommand::Minimize(id) => compositor.minimize_window(id),
             MenuCommand::Place(id, placement) => compositor.place_window(id, placement),
             MenuCommand::Move(id) => compositor.move_with_pointer(id),
@@ -1480,6 +1586,7 @@ impl RunomeShell {
             Target::SystemMenu => self.toggle_menu(Menu::System),
             Target::PreviousMonth => self.month = self.month.first_of_month().saturating_sub(1.month()),
             Target::NextMonth => self.month = self.month.first_of_month().saturating_add(1.month()),
+            Target::Today => self.month = ZonedDateTime::now().date(),
             Target::DarkStyle => self.toggle_scheme(),
             Target::RotationLock => self.toggle_rotation_lock(),
             Target::Tiling => self.toggle_tiling(false),
@@ -1491,17 +1598,20 @@ impl RunomeShell {
             Target::MuteSpeaker | Target::Wireless | Target::Bluetooth | Target::PowerMode => {
                 self.toggle_device(target)
             }
-            Target::PowerButton => self.is_power_open = !self.is_power_open,
+            Target::Wired | Target::Tunnels | Target::Airplane | Target::KeyboardLight => self.toggle_device(target),
+            Target::ScreenshotButton => {
+                self.menu = None;
+                self.screenshots.ask(compositor, self.pointer, false);
+            }
+            Target::BatteryButton => self.open_settings_page(compositor, SettingsPage::Power),
+            Target::SubMenu(list) => self.open_list(compositor, Some(list)),
+            Target::CloseSubMenu => self.open_list(compositor, None),
+            Target::ListRow(row) => self.choose_in_list(compositor, row),
             Target::LockButton => self.lock(compositor),
             Target::SettingsButton => self.open_settings(compositor),
-            Target::SettingsPage(page) => self.open_settings_page(compositor, page),
-            Target::Suspend => {
-                self.menu = None;
-                self.sleep();
-            }
-            Target::Leave(ending) => self.ask_to_leave(ending),
             Target::Notification(id) => self.open_notification(compositor, id),
             Target::CloseNotification(id) => self.close_notification(id, CloseReason::Dismissed),
+            Target::ExpandNotification(id) => self.cards.toggle(id),
             Target::NotificationAction { id, index } => self.press_notification_button(id, index),
             Target::ClearNotifications => self.clear_notifications(),
             Target::DoNotDisturb => self.toggle_do_not_disturb(),
@@ -1688,6 +1798,7 @@ impl RunomeShell {
         until_idle
             .into_iter()
             .chain([until_banner_ends, until_popup_ends, self.recorder.until_change()])
+            .chain([self.screenshots.until_change(self.painted_at)])
             .chain([self.until_choice(self.painted_at)])
             .flatten()
             .fold(until_clock_changes, Duration::min)
@@ -2007,7 +2118,9 @@ impl Shell for RunomeShell {
         let room = self.keyboard.room();
         let shade = self.background.shade();
         let whole = Rect::from_size(screen);
-        self.screenshots.paint(whole, &shade, &mut self.painter, &mut scene);
+        let backdrop = self.background.backdrop();
+        self.screenshots
+            .paint((whole, now), &shade, &backdrop, &mut self.painter, &mut scene);
         self.level_popup.paint(screen, now, &mut self.painter, &mut scene);
         if let Some(dialog) = &self.dialog {
             let shade = self.background.shade();
@@ -2077,7 +2190,9 @@ impl Shell for RunomeShell {
             scene.picture(&shade, screen, 1.0);
             return scene.actors;
         }
-        self.screenshots.paint(screen, &shade, &mut self.painter, &mut scene);
+        let backdrop = self.background.backdrop();
+        self.screenshots
+            .paint((screen, now), &shade, &backdrop, &mut self.painter, &mut scene);
         if self.has_dialog() {
             // Nothing can be clicked before the question on the main screen has its answer.
             scene.picture(&shade, screen, SHADE_OPACITY);
@@ -2146,6 +2261,7 @@ impl Shell for RunomeShell {
                 .any(|screen| screen.dash.is_animating(self.painted_at))
             || self.tray.is_animating(self.painted_at)
             || self.level_popup.is_animating(self.painted_at)
+            || self.screenshots.is_animating(self.painted_at)
     }
 
     fn has_keyboard(&self) -> bool {
@@ -2200,6 +2316,10 @@ impl Shell for RunomeShell {
         self.hovered = self.targets.at(position);
         let is_calling_dash = !compositor.has_fullscreen_window() && self.dash.pointer_moved(position, self.screen);
         self.hovered.is_some() || is_calling_dash || self.has_keyboard()
+    }
+
+    fn pointer_shape(&self) -> CursorIcon {
+        self.screenshots.pointer_shape()
     }
 
     fn button(&mut self, compositor: &mut Compositor, position: Point, button: MouseButton, is_pressed: bool) -> bool {

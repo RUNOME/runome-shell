@@ -14,7 +14,7 @@ use crate::{
 const EDGE_MARGIN: f32 = 4.0;
 const BUTTON_PADDING: f32 = 14.0;
 const BUTTON_MARGIN: f32 = 3.0;
-/// Free space on both sides of the time, so it stays in the middle when a sign appears.
+/// Free space on both sides of the time while there is a sign, which keeps the time in the middle.
 const NOTICE_ROOM: f32 = 10.0;
 const DOT_SIZE: f32 = 8.0;
 const DOT_SPACING: f32 = 6.0;
@@ -99,12 +99,19 @@ pub fn clock_text(now: &ZonedDateTime, style: ClockStyle) -> String {
         (false, true) => "%-I:%M:%S %p",
         (false, false) => "%-I:%M %p",
     };
-    format!("{}  {}", now.strftime(date), now.strftime(time))
+    /// Two wide spaces keep the date and the time apart.
+    const GAP: &str = "\u{2002}\u{2002}";
+    format!("{}{GAP}{}", now.strftime(date), now.strftime(time))
 }
 
 fn layout(content: &PanelContent, painter: &mut Painter) -> PanelLayout {
     let dots = content.workspace_count.saturating_sub(1) as f32 * (DOT_SIZE + DOT_SPACING) + PILL_WIDTH;
-    let clock = painter.text.measure(&content.clock, clock_style()).width + NOTICE_ROOM * 2.0;
+    let notice_room = if content.notice == Notice::None {
+        0.0
+    } else {
+        NOTICE_ROOM
+    };
+    let clock = painter.text.measure(&content.clock, clock_style()).width + notice_room * 2.0;
     let symbol_count = content.symbols.len() as f32;
     let charge = content.charge.as_ref().map_or(0.0, |charge| {
         painter.text.measure(charge, clock_style()).width.ceil() + CHARGE_SPACING
@@ -297,7 +304,7 @@ impl Panel {
 
 /// Returns where a menu below a panel button goes, kept on the screen.
 pub fn menu_rect(button: Rect, size: Size, screen_width: f32) -> Rect {
-    const MARGIN: f32 = 8.0;
+    const MARGIN: f32 = 6.0;
     let center = Point::new(button.center().x, PANEL_HEIGHT + MARGIN + size.height / 2.0);
     let rect = Rect::centered_at(center, size);
     let last_x = (screen_width - size.width - MARGIN).max(MARGIN);
@@ -322,12 +329,12 @@ mod tests {
             .at(14, 5, 0, 0)
             .in_tz("UTC")
             .expect("the time exists");
-        assert_eq!(clock_text(&time, ClockStyle::default()), "Mar 7  2:05 PM");
+        assert_eq!(clock_text(&time, ClockStyle::default()), "Mar 7\u{2002}\u{2002}2:05 PM");
         let full = ClockStyle {
             is_24h: true,
             has_weekday: true,
             has_seconds: true,
         };
-        assert!(clock_text(&time, full).ends_with("Mar 7  14:05:00"));
+        assert!(clock_text(&time, full).ends_with("Mar 7\u{2002}\u{2002}14:05:00"));
     }
 }

@@ -289,19 +289,22 @@ pub fn length_text(length: Duration) -> String {
 /// Returns the message that tells the user where the video is.
 pub fn notification(result: &io::Result<PathBuf>) -> Notification {
     let (title, body, actions) = match result {
-        Ok(file) => {
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
+        Ok(_) => {
             let show = Action {
                 key: DEFAULT_ACTION.to_owned(),
                 label: String::new(),
             };
-            ("Screencast Recorded", format!("{name} is in Videos."), vec![show])
+            (
+                "Screencast Recorded",
+                "Click here to view the video".to_owned(),
+                vec![show],
+            )
         }
         Err(error) => ("The Screencast Was Not Recorded", error.to_string(), Vec::new()),
     };
     Notification {
         id: NOTIFICATION_ID,
-        app_name: "Screencast".to_owned(),
+        app_name: "Screen Capture".to_owned(),
         app_id: None,
         icon: "camera-video".to_owned(),
         image: None,
