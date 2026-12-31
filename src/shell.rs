@@ -22,6 +22,7 @@ use rtk::{
     IconLoader, Point, Rect, Size,
     apps::{App, AppSystem, EntryFiles},
     file_apps::FileApps,
+    icons::data_folders,
     reader::Reader,
 };
 use runome_settings_daemon::{
@@ -31,6 +32,7 @@ use runome_settings_daemon::{
         awake::AwakeState,
         bluetooth::BluetoothRequest,
         pairing::PairingDesk,
+        search::{SearchProvider, chosen_providers, installed_providers},
         sound::Direction,
         tunnels::{Tunnel, TunnelRequest},
         wifi::{Network, WifiRequest},
@@ -41,17 +43,19 @@ use runome_settings_daemon::{
 };
 use tracing::{debug, error, warn};
 
-use self::shortcuts::{ShortcutState, layout_letters};
+use self::shortcuts::{ShortcutState, layout_letters, way_of};
 use crate::{
     app_grid::{self, DraggedApp, GridItem},
     background::{Background, Chosen},
     bindings::bindings,
-    context_menu::{Anchor, ContextMenu, MenuCommand},
+    context_menu::{Anchor, ContextMenu, MENU_ORIGIN, MenuCommand},
     dash::{Dash, DashContext, DashStyle, Edge, Presence},
     devices::{Devices, players::PlayerCommand},
     dialog_parts::SHADE_OPACITY,
     end_dialog::{EndDialog, EndDialogPicture},
+    fading::Fading,
     favorites,
+    focus::{self, Way},
     key_monitor::KeyMonitor,
     layout::{PANEL_HEIGHT, stage, to_rect},
     level_popup::{LevelContent, LevelPopup, PopupDetail},
@@ -71,6 +75,7 @@ use crate::{
     scene::Scene,
     screen_keyboard::{self, Need, Presser, ScreenKeyboard},
     screenshot::{self, Screenshots},
+    search::Search,
     session::{Ending, SessionLink},
     sharing::Sharing,
     status::Status,
@@ -81,6 +86,7 @@ use crate::{
     title_bars::TitleBars,
     unlock::Unlocker,
     until_next_minute,
+    wellbeing::{UserState, Wellbeing},
 };
 
 /// Tells how to get back the keys that a program took.
@@ -88,6 +94,8 @@ const SHORTCUTS_GIVEN: LevelContent = LevelContent {
     symbol: "input-keyboard-symbolic",
     detail: PopupDetail::Text("Press Super + Escape to use the desktop’s shortcuts"),
 };
+/// The kind of text on the clipboard.
+const COPIED_TEXT: &str = "text/plain;charset=utf-8";
 /// How often the battery and network are read.
 const STATUS_INTERVAL: Duration = Duration::from_secs(10);
 /// How long the shown second is right at most.
@@ -142,7 +150,9 @@ pub struct RunomeShell {
     /// The view that follows fingers now.
     swipe: Option<SwipeState>,
     menu: Option<Menu>,
-    /// Whether the system menu shows the ways to leave.
+    menu_fading: Fading<Menu>,
+    context_menu_fading: Fading<Anchor>,
+    question_fading: Fading<()>,
     /// The list that is open inside of the system menu.
     sub_menu: Option<SubMenu>,
     /// The question that waits for an answer.
@@ -155,6 +165,9 @@ pub struct RunomeShell {
     role: Role,
     /// None when its thread could not start, and the defaults apply.
     settings_link: Option<SettingsLink>,
+    /// Asks applications for results in a session.
+    search: Option<Search>,
+    wellbeing: Wellbeing,
     screenshots: Screenshots,
     recorder: Recorder,
     /// The files that messages are about, by the number of the message.
@@ -209,6 +222,17 @@ fn input_method_command(id: &str) -> Vec<String> {
         warn!(id, "The chosen input method is not installed");
     }
     chosen.map(App::command).unwrap_or_default()
+}
+
+/// Returns the program that plays a sound of the usual sound theme, or nothing when the sound is not installed.
+fn command_to_play(name: &str) -> Option<Vec<String>> {
+    const PLAYER: &str = "pw-play";
+    let file = Path::new("sounds/freedesktop/stereo").join(name).with_extension("oga");
+    let file = data_folders()
+        .into_iter()
+        .map(|folder| folder.join(&file))
+        .find(|file| file.is_file())?;
+    Some(vec![PLAYER.to_owned(), file.to_string_lossy().into_owned()])
 }
 
 /// Returns the command that shows a file in its folder.
@@ -342,6 +366,9 @@ impl RunomeShell {
             grabbed_at: None,
             swipe: None,
             menu: None,
+            menu_fading: Fading::default(),
+            context_menu_fading: Fading::default(),
+            question_fading: Fading::default(),
             sub_menu: None,
             dialog: None,
             dialog_picture: EndDialogPicture::default(),
@@ -349,6 +376,8 @@ impl RunomeShell {
             sharing: None,
             role,
             settings_link: None,
+            search: None,
+            wellbeing: Wellbeing::new(data_folders().into_iter().next()),
             screenshots: Screenshots::new(),
             recorder: Recorder::default(),
             saved_files: HashMap::new(),
@@ -1014,6 +1043,33 @@ impl RunomeShell {
         }
     }
 
+    /// Counts the time at the screen and tells the user when it is time for a break.
+    fn follow_wellbeing(&mut self, compositor: &mut Compositor, clock: &ZonedDateTime, now: Instant) {
+        let Some(link) = &self.settings_link else {
+            return;
+        };
+        let settings = link.settings();
+        let user = UserState {
+            now,
+            idle: compositor.idle_time(),
+            is_locked: self.lock_screen.is_some(),
+        };
+        let news = self.wellbeing.follow(settings, clock, user);
+        compositor.set_gray(self.wellbeing.is_gray(settings, clock));
+        let sound = (news.is_break_over && settings.has_break_sounds).then(|| command_to_play("complete"));
+        if let Some(command) = sound.flatten() {
+            compositor.launch(&command);
+        }
+        for id in news.outdated {
+            self.close_notification(id, CloseReason::Expired);
+        }
+        for message in news.shown {
+            for old in self.tray.add(message, now) {
+                self.report_closed(old, CloseReason::Expired);
+            }
+        }
+    }
+
     fn refresh_status(&mut self, now: Instant) {
         if let Some(devices) = &mut self.devices {
             devices.refresh();
@@ -1053,12 +1109,13 @@ impl RunomeShell {
         let mut front = Scene::default();
         let places = self.panel.paint(content, &mut self.painter, &mut front);
         let (look, hovered, width) = (self.painter.look, self.hovered, self.screen.width);
+        let mut opened = Scene::default();
         match self.menu {
             Some(Menu::Calendar) => {
                 let area = message_area(places.clock, width);
                 let list = (&self.tray, &self.list_view);
                 self.cards
-                    .paint_list(list, &self.apps, (area, hovered), &mut self.painter, scene);
+                    .paint_list(list, &self.apps, (area, hovered), &mut self.painter, &mut opened);
                 let content = CalendarContent {
                     look,
                     today: clock.date(),
@@ -1072,16 +1129,60 @@ impl RunomeShell {
                     has_messages: !self.tray.notifications().is_empty(),
                 };
                 self.menus
-                    .paint_calendar(content, places.clock, width, &mut self.painter, scene);
+                    .paint_calendar(content, places.clock, width, &mut self.painter, &mut opened);
             }
             Some(Menu::System) => {
                 let content = self.system_content();
                 self.system_menu
-                    .paint(content, places.system, width, &mut self.painter, scene);
+                    .paint(content, places.system, width, &mut self.painter, &mut opened);
             }
             None => {}
         }
+        let (whole, now) = (Rect::from_size(self.screen), self.painted_at);
+        match self.menu {
+            Some(menu) => self.menu_fading.show(menu, opened, (whole, MENU_ORIGIN), now, scene),
+            None => self.menu_fading.show_leaving(whole, now, scene),
+        }
         scene.append(front);
+    }
+
+    fn paint_context_menu(&mut self, screen: Rect, scene: &mut Scene) {
+        let now = self.painted_at;
+        let Some(menu) = self.context_menu.as_mut().filter(|menu| menu.is_on(screen)) else {
+            self.context_menu_fading.show_leaving(screen, now, scene);
+            return;
+        };
+        let mut opened = Scene::default();
+        menu.paint(screen, self.hovered, &mut self.painter, &mut opened);
+        let way = (screen, menu.origin());
+        self.context_menu_fading.show(menu.anchor(), opened, way, now, scene);
+    }
+
+    /// Draws the question that waits for an answer.
+    fn paint_question(&mut self, compositor: &Compositor, room: Size, scene: &mut Scene) {
+        let mut opened = Scene::default();
+        let shade = self.background.shade();
+        if let Some(dialog) = &self.dialog {
+            self.dialog_picture
+                .paint(dialog, room, self.hovered, &shade, &mut self.painter, &mut opened);
+        }
+        if let Some(dialog) = &mut self.run_dialog {
+            dialog.paint(room, &shade, &mut self.painter, &mut opened);
+        }
+        if let Some(permissions) = &mut self.permissions {
+            let state = (self.hovered, compositor.is_caps_lock_on());
+            permissions.paint(room, state, &shade, &mut self.painter, &mut opened);
+        }
+        if let Some(sharing) = &mut self.sharing {
+            sharing.paint(room, self.hovered, &shade, &mut self.painter, &mut opened);
+        }
+        let (whole, now) = (Rect::from_size(self.screen), self.painted_at);
+        if self.has_dialog() {
+            let way = (whole, Point::default());
+            self.question_fading.show((), opened, way, now, scene);
+        } else {
+            self.question_fading.show_leaving(whole, now, scene);
+        }
     }
 
     /// Shows where a dragged window would land.
@@ -1214,6 +1315,9 @@ impl RunomeShell {
         if let Some(sharing) = &mut self.sharing {
             sharing.background.answer(id, Some(key));
         }
+        if let Some(link) = &self.settings_link {
+            self.wellbeing.answer(link.settings(), id, key);
+        }
         if let Some(notices) = &self.notices {
             notices.action_invoked(id, key);
         }
@@ -1299,6 +1403,45 @@ impl RunomeShell {
     fn launch(&mut self, compositor: &mut Compositor, app: usize) {
         compositor.launch(&self.apps.apps()[app].command());
         self.overview.hide();
+    }
+
+    /// Lets an application show something it found, or all of it.
+    fn open_result(&mut self, compositor: &mut Compositor, answer: usize, result: Option<usize>) {
+        let Some(search) = &self.search else {
+            return;
+        };
+        let found = result.and_then(|number| search.answer(answer)?.results.get(number));
+        if let Some(text) = found.and_then(|result| result.copied.clone()) {
+            compositor.copy(COPIED_TEXT, Arc::new(text.into_bytes()));
+        }
+        compositor.expect_window();
+        search.open(answer, result, compositor.new_start_token());
+        self.overview.hide();
+    }
+
+    /// Asks applications what fits to the typed words.
+    fn follow_search(&mut self) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let query = if self.overview.is_open() {
+            self.overview.query.as_str()
+        } else {
+            ""
+        };
+        let settings = self.settings_link.as_ref().map(|link| link.settings());
+        let apps = &self.apps;
+        search.follow(query, || {
+            let Some(settings) = settings.filter(|settings| settings.has_app_search) else {
+                return Vec::new();
+            };
+            let installed = installed_providers(&data_folders());
+            let chosen = chosen_providers(installed, settings).into_iter();
+            let is_wanted = |(provider, is_on): (SearchProvider, bool)| {
+                (is_on && apps.position(&provider.app).is_some()).then_some(provider)
+            };
+            chosen.filter_map(is_wanted).collect()
+        });
     }
 
     /// Returns the window of an application that was used last.
@@ -1687,6 +1830,9 @@ impl RunomeShell {
             Target::ShowApps if self.overview.is_grid_open() => self.overview.show(stage::WINDOWS),
             Target::ShowApps => self.overview.show(stage::APPS),
             Target::App(app) => self.launch(compositor, app),
+            Target::SearchResult { answer, result } => self.open_result(compositor, answer, Some(result)),
+            Target::SearchApp(answer) => self.open_result(compositor, answer, None),
+            Target::ClearSearch => self.overview.clear_search(),
             Target::GridPage(page) => self.overview.grid.show_page(page),
             Target::Folder(folder) => self.overview.grid.open_folder(folder),
             Target::FolderName => {
@@ -1825,6 +1971,8 @@ impl RunomeShell {
         let until_banner_ends = self.tray.until_change(self.painted_at);
         let until_popup_ends = self.level_popup.until_change(self.painted_at);
         let until_idle = [self.until_lock(compositor), self.until_suspend(compositor)];
+        let settings = self.settings_link.as_ref().map(SettingsLink::settings);
+        let until_break = settings.and_then(|settings| self.wellbeing.until_change(settings, compositor.idle_time()));
         let until_clock_changes = if self.clock_style.has_seconds {
             UNTIL_NEXT_SECOND
         } else {
@@ -1834,7 +1982,7 @@ impl RunomeShell {
             .into_iter()
             .chain([until_banner_ends, until_popup_ends, self.recorder.until_change()])
             .chain([self.screenshots.until_change(self.painted_at)])
-            .chain([self.until_choice(self.painted_at)])
+            .chain([self.until_choice(self.painted_at), until_break])
             .flatten()
             .fold(until_clock_changes, Duration::min)
     }
@@ -1989,17 +2137,17 @@ impl RunomeShell {
             return;
         }
         match press.key {
-            Keysym::Escape if self.overview.is_searching() => self.overview.query.clear(),
+            Keysym::Escape if self.overview.is_searching() => self.overview.clear_search(),
             Keysym::Escape if self.overview.is_grid_open() => self.overview.show(stage::WINDOWS),
             Keysym::Escape => self.overview.hide(),
             Keysym::BackSpace => self.overview.erase_character(),
             Keysym::Return | Keysym::KP_Enter => {
-                let found = self.apps.search(&self.overview.query);
-                if let Some(app) = found.get(self.overview.selected_result) {
-                    self.launch(compositor, *app);
+                if let Some(target) = self.overview.marked_result(&self.apps, self.search.as_ref()) {
+                    self.clicked(compositor, target);
                 }
             }
-            Keysym::Left | Keysym::Right => self.arrow_pressed(compositor, press.key == Keysym::Right),
+            key if self.overview.is_searching() && way_of(key).is_some() => self.step_result(way_of(key)),
+            Keysym::Left | Keysym::Right => self.step_view(compositor, press.key == Keysym::Right),
             Keysym::Page_Up | Keysym::Page_Down => self.step_view(compositor, press.key == Keysym::Page_Down),
             _ => {
                 if let Some(character) = press.character {
@@ -2009,17 +2157,14 @@ impl RunomeShell {
         }
     }
 
-    fn arrow_pressed(&mut self, compositor: &mut Compositor, is_forward: bool) {
-        if self.overview.is_searching() {
-            let last = self.apps.search(&self.overview.query).len().saturating_sub(1);
-            let current = self.overview.selected_result;
-            self.overview.selected_result = if is_forward {
-                (current + 1).min(last)
-            } else {
-                current.saturating_sub(1)
-            };
-        } else {
-            self.step_view(compositor, is_forward);
+    /// Goes to the next result in a direction.
+    fn step_result(&mut self, way: Option<Way>) {
+        let current = self.overview.marked_result(&self.apps, self.search.as_ref());
+        let next = way.and_then(|way| focus::next(&self.targets, current, way, Target::is_found));
+        if next.is_some() {
+            self.overview.key_result = next;
+            // The pointer may still be over another result.
+            self.hovered = None;
         }
     }
 
@@ -2070,6 +2215,10 @@ impl Shell for RunomeShell {
                 Err(error) => error!(%error, "Could not talk to the session"),
             }
         }
+        match Search::start(compositor.waker()) {
+            Ok(search) => self.search = Some(search),
+            Err(error) => error!(%error, "The search only finds applications"),
+        }
         let waker = compositor.waker();
         match SettingsLink::start(move || waker.wake()) {
             Ok(link) => self.settings_link = Some(link),
@@ -2118,6 +2267,7 @@ impl Shell for RunomeShell {
         let screens: Vec<Rect> = compositor.screens_for_shell().into_iter().map(to_rect).collect();
         self.other_screens.retain(|known| screens.contains(&known.area));
         self.refresh_status(now);
+        self.follow_search();
         self.follow_orientation(compositor);
         if self.awake_wishes().keeps_screen_on {
             compositor.note_use();
@@ -2126,6 +2276,7 @@ impl Shell for RunomeShell {
         let was_locked = self.lock_screen.is_some();
         self.follow_lock(compositor);
         self.follow_idle_time(compositor);
+        self.follow_wellbeing(compositor, &clock, now);
         self.follow_pictures(compositor, now);
         self.follow_recording(compositor, now);
         self.follow_permissions();
@@ -2140,6 +2291,9 @@ impl Shell for RunomeShell {
             if !was_locked {
                 self.report_locked();
             }
+            self.menu_fading.forget();
+            self.context_menu_fading.forget();
+            self.question_fading.forget();
             let actors = self.paint_lock_screen(compositor, screen, &clock);
             self.tell_reader(compositor);
             return actors;
@@ -2158,33 +2312,16 @@ impl Shell for RunomeShell {
         self.screenshots
             .paint((whole, now), &shade, &backdrop, &mut self.painter, &mut scene);
         self.level_popup.paint(screen, now, &mut self.painter, &mut scene);
-        if let Some(dialog) = &self.dialog {
-            let shade = self.background.shade();
-            self.dialog_picture
-                .paint(dialog, room, self.hovered, &shade, &mut self.painter, &mut scene);
-        }
-        if let Some(dialog) = &mut self.run_dialog {
-            let shade = self.background.shade();
-            dialog.paint(room, &shade, &mut self.painter, &mut scene);
-        }
-        if let Some(permissions) = &mut self.permissions {
-            let shade = self.background.shade();
-            let state = (self.hovered, compositor.is_caps_lock_on());
-            permissions.paint(room, state, &shade, &mut self.painter, &mut scene);
-        }
-        if let Some(sharing) = &mut self.sharing {
-            let shade = self.background.shade();
-            sharing.paint(room, self.hovered, &shade, &mut self.painter, &mut scene);
-        }
+        self.paint_question(compositor, room, &mut scene);
         self.overview
             .grid
             .paint_dragged(&self.apps, &mut self.painter, &mut scene);
         self.switcher.paint(screen, &mut self.painter, &mut scene);
-        if let Some(menu) = self.context_menu.as_mut().filter(|menu| menu.is_on(whole)) {
-            menu.paint(whole, self.hovered, &mut self.painter, &mut scene);
-        }
+        self.paint_context_menu(whole, &mut scene);
         if self.overview.is_open() || !compositor.has_fullscreen_window() {
             self.paint_panel(compositor, &clock, &mut scene);
+        } else {
+            self.menu_fading.forget();
         }
         if let Some(banner) = self.tray.banner(now) {
             let place = (screen, self.hovered);
@@ -2198,6 +2335,7 @@ impl Shell for RunomeShell {
         let mut context = OverviewContext {
             compositor,
             apps: &self.apps,
+            search: self.search.as_ref(),
             background: &mut self.background,
             hovered: self.hovered,
             now,
@@ -2229,14 +2367,15 @@ impl Shell for RunomeShell {
         let backdrop = self.background.backdrop();
         self.screenshots
             .paint((screen, now), &shade, &backdrop, &mut self.painter, &mut scene);
+        let shade_opacity = SHADE_OPACITY * self.question_fading.openness(now);
+        if shade_opacity > 0.0 {
+            scene.picture(&shade, screen, shade_opacity);
+        }
         if self.has_dialog() {
             // Nothing can be clicked before the question on the main screen has its answer.
-            scene.picture(&shade, screen, SHADE_OPACITY);
             scene.target(screen, Target::Surface);
         }
-        if let Some(menu) = self.context_menu.as_mut().filter(|menu| menu.is_on(screen)) {
-            menu.paint(screen, self.hovered, &mut self.painter, &mut scene);
-        }
+        self.paint_context_menu(screen, &mut scene);
         self.paint_snap_preview(compositor, &mut scene);
         let is_in_overview = self.overview.openness(now) > stage::DESKTOP;
         let has_dash = self.has_dash_elsewhere();
@@ -2264,6 +2403,7 @@ impl Shell for RunomeShell {
             let mut context = OverviewContext {
                 compositor,
                 apps: &self.apps,
+                search: self.search.as_ref(),
                 background: &mut self.background,
                 hovered: self.hovered,
                 now,
@@ -2298,6 +2438,9 @@ impl Shell for RunomeShell {
             || self.tray.is_animating(self.painted_at)
             || self.level_popup.is_animating(self.painted_at)
             || self.screenshots.is_animating(self.painted_at)
+            || self.menu_fading.is_animating(self.painted_at)
+            || self.context_menu_fading.is_animating(self.painted_at)
+            || self.question_fading.is_animating(self.painted_at)
     }
 
     fn has_keyboard(&self) -> bool {

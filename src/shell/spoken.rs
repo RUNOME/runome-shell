@@ -214,14 +214,10 @@ impl RunomeShell {
     /// Returns the part that keys go to now.
     fn spoken_focus(&self, has_field: bool) -> Option<u64> {
         let menu_entry = self.context_menu.as_ref().and_then(|menu| menu.selected());
-        let found = || self.apps.search(&self.overview.query);
-        let result = self
-            .overview
-            .is_searching()
-            .then(|| found().get(self.overview.selected_result).copied());
+        let result = self.overview.marked_result(&self.apps, self.search.as_ref());
         let target = menu_entry
             .map(Target::MenuEntry)
-            .or(result.flatten().map(Target::App))
+            .or(result)
             .or(self.shortcuts.key_target);
         let typed = has_field.then(|| number("answer"));
         let search = self.overview.is_open().then_some(Target::Search);
@@ -293,6 +289,17 @@ impl RunomeShell {
             }
             Target::ShowApps => Words::new(PartKind::Toggle(self.overview.is_grid_open()), "Show Apps"),
             Target::App(app) => Words::button(self.app_name(app)),
+            Target::SearchResult { answer, result } => {
+                let found = self.search.as_ref()?.answer(answer)?.results.get(result)?;
+                Words::button(&found.title).with_detail(&found.text)
+            }
+            Target::SearchApp(answer) => {
+                let app = self
+                    .apps
+                    .position(&self.search.as_ref()?.answer(answer)?.provider.app)?;
+                Words::button(format!("Show All in {}", self.app_name(app)))
+            }
+            Target::ClearSearch => Words::button("Clear Search"),
             Target::Folder(folder) => {
                 let name = &self.overview.grid.folders().get(folder)?.name;
                 Words::button(name).with_detail("Folder")

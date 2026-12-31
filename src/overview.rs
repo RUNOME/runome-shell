@@ -16,6 +16,7 @@ use crate::{
     layout::{OverviewLayout, on_picture, picture_elsewhere, stage, to_rect},
     painter::{Cached, Look, Painter, TEXT_SIZE},
     scene::Scene,
+    search::{Answer, ResultCards, Search},
     swipe::{Moved, SwipeState},
     targets::Target,
     window_layout,
@@ -44,14 +45,16 @@ pub struct Overview {
     unfinished: String,
     /// Where the typed text ends in the search entry.
     caret_x: f32,
-    pub selected_result: usize,
-    search_entry: Cached<(Look, String, String)>,
+    /// The result that the user went to with the keys.
+    pub key_result: Option<Target>,
+    search_entry: Cached<(Look, String, String, bool)>,
     /// The icons of window previews by name and by the scale of the screen they are on.
     icons: HashMap<(String, u32), Cached<Look>>,
     title: Cached<(Look, String, u32)>,
     title_size: Size,
     close: Cached<(Look, bool)>,
-    no_results: Cached<Look>,
+    message: Cached<(Look, &'static str)>,
+    cards: ResultCards,
 }
 
 struct PreviewWindow {
@@ -90,6 +93,7 @@ fn preview_window(compositor: &Compositor, window: &ManagedWindow) -> PreviewWin
 pub struct OverviewContext<'a> {
     pub compositor: &'a Compositor,
     pub apps: &'a AppSystem,
+    pub search: Option<&'a Search>,
     pub background: &'a mut Background,
     pub hovered: Option<Target>,
     pub now: Instant,
@@ -114,7 +118,7 @@ impl Overview {
             query: String::new(),
             unfinished: String::new(),
             caret_x: 0.0,
-            selected_result: 0,
+            key_result: None,
             search_entry: Cached::default(),
             dash: DashStyle::IN_OVERVIEW,
             grid: AppGrid::new(),
@@ -122,7 +126,8 @@ impl Overview {
             title: Cached::default(),
             title_size: Size::default(),
             close: Cached::default(),
-            no_results: Cached::default(),
+            message: Cached::default(),
+            cards: ResultCards::default(),
         }
     }
 
@@ -165,7 +170,7 @@ impl Overview {
         self.grid.leave();
         self.query.clear();
         self.unfinished.clear();
-        self.selected_result = 0;
+        self.key_result = None;
     }
 
     /// Lets fingers take hold of the view that lies in their direction.
@@ -214,7 +219,7 @@ impl Overview {
     pub fn forget_apps(&mut self) {
         self.grid.forget_apps();
         self.icons.clear();
-        self.selected_result = 0;
+        self.key_result = None;
     }
 
     pub fn scroll_to_workspace(&mut self, index: usize) {
@@ -229,7 +234,7 @@ impl Overview {
 
     pub fn type_character(&mut self, character: char) {
         self.query.push(character);
-        self.selected_result = 0;
+        self.key_result = None;
     }
 
     /// Adds text from an input method.
@@ -241,7 +246,7 @@ impl Overview {
         self.unfinished = typed.unfinished;
         if !typed.finished.is_empty() {
             self.query.push_str(&typed.finished);
-            self.selected_result = 0;
+            self.key_result = None;
         }
     }
 
@@ -254,9 +259,15 @@ impl Overview {
         Rect::new(entry.x + self.caret_x, entry.y, 1.0, entry.height)
     }
 
+    pub fn clear_search(&mut self) {
+        self.query.clear();
+        self.unfinished.clear();
+        self.key_result = None;
+    }
+
     pub fn erase_character(&mut self) {
         self.query.pop();
-        self.selected_result = 0;
+        self.key_result = None;
     }
 
     /// Paints everything below the panel, including the plain desktop when the overview is closed.
@@ -265,7 +276,7 @@ impl Overview {
         let layout = self.layout(screen);
         if stage > stage::DESKTOP {
             let opacity = stage.min(1.0);
-            self.paint_search_entry(&layout, opacity, painter, scene);
+            self.paint_search_entry(&layout, (opacity, context.hovered), painter, scene);
         }
         if self.is_searching() {
             self.paint_results(&layout, context, painter, scene);
@@ -322,16 +333,32 @@ impl Overview {
         }
     }
 
-    fn paint_search_entry(&mut self, layout: &OverviewLayout, opacity: f32, painter: &mut Painter, scene: &mut Scene) {
-        let key = (painter.look, self.query.clone(), self.unfinished.clone());
+    fn paint_search_entry(
+        &mut self,
+        layout: &OverviewLayout,
+        (opacity, hovered): (f32, Option<Target>),
+        painter: &mut Painter,
+        scene: &mut Scene,
+    ) {
+        let is_clear_hovered = hovered == Some(Target::ClearSearch);
+        let key = (
+            painter.look,
+            self.query.clone(),
+            self.unfinished.clone(),
+            is_clear_hovered,
+        );
         let size = layout.search.size();
         let caret_x = &mut self.caret_x;
-        let texture = self.search_entry.get(key, |(_, query, unfinished)| {
-            let (texture, end) = draw_search_entry(query, unfinished, size, painter);
+        let texture = self.search_entry.get(key, |(_, query, unfinished, _)| {
+            let (texture, end) = draw_search_entry(query, unfinished, is_clear_hovered, size, painter);
             *caret_x = end;
             texture
         });
         scene.picture(&texture, layout.search, opacity);
+        if !self.query.is_empty() {
+            let button = clear_button(size).translated(layout.search.x, layout.search.y);
+            scene.target(button, Target::ClearSearch);
+        }
         scene.target(layout.search, Target::Search);
     }
 
@@ -475,6 +502,31 @@ impl Overview {
         scene.picture(&texture, Rect::centered_at(center, size), 1.0);
     }
 
+    /// Lists what the search shows from the top to the bottom.
+    pub fn results(&self, apps: &AppSystem, search: Option<&Search>) -> Vec<Target> {
+        const MAX_APPS: usize = 6;
+        let found = apps.search(&self.query).into_iter().take(MAX_APPS).map(Target::App);
+        let answers = search.into_iter().flat_map(Search::answers).enumerate();
+        let others = answers.flat_map(|(answer, found)| {
+            let results = 0..found.results.len();
+            results.map(move |result| Target::SearchResult { answer, result })
+        });
+        found.chain(others).collect()
+    }
+
+    /// Returns the result that the Enter key opens, which is the first one until the user goes to another.
+    pub fn marked_result(&self, apps: &AppSystem, search: Option<&Search>) -> Option<Target> {
+        if !self.is_searching() {
+            return None;
+        }
+        let results = self.results(apps, search);
+        let is_there = |target: &Target| match target {
+            Target::SearchApp(answer) => search.is_some_and(|search| search.answer(*answer).is_some()),
+            _ => results.contains(target),
+        };
+        self.key_result.filter(is_there).or_else(|| results.first().copied())
+    }
+
     fn paint_results(
         &mut self,
         layout: &OverviewLayout,
@@ -482,39 +534,62 @@ impl Overview {
         painter: &mut Painter,
         scene: &mut Scene,
     ) {
-        const MAX_RESULTS: usize = 6;
         const SPACING: f32 = 12.0;
-        let found = context.apps.search(&self.query);
-        let found = &found[..found.len().min(MAX_RESULTS)];
-        if found.is_empty() {
-            let size = Size::new(layout.results.width, APP_TILE.height);
-            let texture = self.no_results.get(painter.look, |_| {
-                let mut canvas = painter.canvas(size);
-                let style = TextStyle::new(TEXT_SIZE * MESSAGE_TEXT_SCALE, painter.dark_palette().dim_text)
-                    .align(Align::Center);
-                painter
-                    .text
-                    .draw(&mut canvas, "No Results", Rect::from_size(size), style);
-                Texture::new(&canvas)
-            });
-            let rect = Rect::new(layout.results.x, layout.results.y, size.width, size.height);
-            scene.picture(&texture, rect, 1.0);
+        let results = self.results(context.apps, context.search);
+        if results.is_empty() {
+            let is_waiting = context.search.is_some_and(Search::is_waiting);
+            let message = if is_waiting { "Searching…" } else { "No Results" };
+            self.paint_message(message, layout.results, painter, scene);
             return;
         }
-        let width = found.len() as f32 * (APP_TILE.width + SPACING) - SPACING;
+        let hovered = context.hovered.filter(|target| target.is_found());
+        let marked = hovered.or_else(|| self.marked_result(context.apps, context.search));
+        let apps: Vec<Target> = results
+            .into_iter()
+            .filter(|target| matches!(target, Target::App(_)))
+            .collect();
+        let width = apps.len() as f32 * (APP_TILE.width + SPACING) - SPACING;
         let mut x = layout.results.center().x - width / 2.0;
-        for (place, app) in found.iter().enumerate() {
-            let rect = Rect::new(x.round(), layout.results.y, APP_TILE.width, APP_TILE.height);
-            let is_highlighted = place == self.selected_result || context.hovered == Some(Target::App(*app));
+        for target in &apps {
+            let Target::App(app) = *target else {
+                continue;
+            };
             let tile = Tile {
-                item: GridItem::App(*app),
-                rect,
+                item: GridItem::App(app),
+                rect: Rect::new(x.round(), layout.results.y, APP_TILE.width, APP_TILE.height),
                 opacity: 1.0,
-                is_highlighted,
+                is_highlighted: marked == Some(*target),
             };
             self.grid.paint_tile(tile, context.apps, painter, scene);
             x += APP_TILE.width + SPACING;
         }
+        let Some(search) = context.search else {
+            return;
+        };
+        let used = if apps.is_empty() {
+            0.0
+        } else {
+            APP_TILE.height + SPACING
+        };
+        let area = layout.results;
+        let area = Rect::new(area.x, area.y + used, area.width, area.height - used);
+        let answers: Vec<&Answer> = search.answers().collect();
+        let marked = (marked, context.apps);
+        self.cards.paint(&answers, area, marked, painter, scene);
+    }
+
+    /// Shows a text in place of results.
+    fn paint_message(&mut self, message: &'static str, area: Rect, painter: &mut Painter, scene: &mut Scene) {
+        let size = Size::new(area.width, APP_TILE.height);
+        let texture = self.message.get((painter.look, message), |_| {
+            let mut canvas = painter.canvas(size);
+            let color = painter.dark_palette().dim_text;
+            let style = TextStyle::new(TEXT_SIZE * MESSAGE_TEXT_SCALE, color).align(Align::Center);
+            painter.text.draw(&mut canvas, message, Rect::from_size(size), style);
+            Texture::new(&canvas)
+        });
+        let rect = Rect::new(area.x, area.y, size.width, size.height);
+        scene.picture(&texture, rect, 1.0);
     }
 }
 
@@ -530,13 +605,27 @@ fn workspace_windows(workspace: usize, stage: f32, compositor: &Compositor) -> V
         .collect()
 }
 
+/// Returns where the button is that empties a search entry of a size.
+fn clear_button(entry: Size) -> Rect {
+    const MARGIN: f32 = 6.0;
+    let side = entry.height - MARGIN * 2.0;
+    Rect::new(entry.width - MARGIN - side, MARGIN, side, side)
+}
+
 /// Draws the search entry and returns where its text ends.
-fn draw_search_entry(query: &str, unfinished: &str, size: Size, painter: &mut Painter) -> (Texture, f32) {
+fn draw_search_entry(
+    query: &str,
+    unfinished: &str,
+    is_clear_hovered: bool,
+    size: Size,
+    painter: &mut Painter,
+) -> (Texture, f32) {
     const SYMBOL_SIZE: f32 = 16.0;
     const SYMBOL_MARGIN: f32 = 14.0;
     const TEXT_MARGIN: f32 = 10.0;
     const CURSOR_HEIGHT: f32 = 18.0;
     const UNDERLINE_HEIGHT: f32 = 1.0;
+    const RING_WIDTH: f32 = 2.0;
     let palette = painter.dark_palette();
     let mut canvas = painter.canvas(size);
     canvas.fill_rounded(Rect::from_size(size), size.height / 2.0, palette.control);
@@ -554,6 +643,16 @@ fn draw_search_entry(query: &str, unfinished: &str, size: Size, painter: &mut Pa
         painter.text.draw(&mut canvas, "Type to search", room, style);
         return (Texture::new(&canvas), x);
     }
+    canvas.stroke_rounded(Rect::from_size(size), size.height / 2.0, RING_WIDTH, palette.accent);
+    let clear = clear_button(size);
+    if !query.is_empty() {
+        if is_clear_hovered {
+            canvas.fill_rounded(clear, clear.height / 2.0, palette.control_hover);
+        }
+        let place = Rect::centered_at(clear.center(), Size::new(SYMBOL_SIZE, SYMBOL_SIZE));
+        painter.symbol(&mut canvas, "edit-clear-symbolic", place, palette.text);
+    }
+    let room = Rect::new(x, 0.0, clear.x - x - TEXT_MARGIN, size.height);
     let style = TextStyle::new(TEXT_SIZE, palette.text);
     let text = format!("{query}{unfinished}");
     painter.text.draw(&mut canvas, &text, room, style);

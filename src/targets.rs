@@ -127,6 +127,15 @@ pub enum Target {
     /// An application in the grid or the search results.
     App(usize),
     GridPage(usize),
+    /// Something that an application found, both counted from the top.
+    SearchResult {
+        answer: usize,
+        result: usize,
+    },
+    /// An application with results, which shows all of them.
+    SearchApp(usize),
+    /// The button that empties the search entry.
+    ClearSearch,
     /// A folder in the grid of applications.
     Folder(usize),
     FolderName,
@@ -154,6 +163,14 @@ impl Target {
                 | Target::StopRecording
                 | Target::ScreenKeyboard
                 | Target::KeyboardLayout
+        )
+    }
+
+    /// Returns whether the part is something that a search found.
+    pub fn is_found(self) -> bool {
+        matches!(
+            self,
+            Target::App(_) | Target::SearchResult { .. } | Target::SearchApp(_)
         )
     }
 

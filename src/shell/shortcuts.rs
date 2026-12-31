@@ -120,7 +120,7 @@ pub fn layout_letters(code: &str) -> String {
     code[..end].to_uppercase()
 }
 
-fn way_of(key: Keysym) -> Option<Way> {
+pub(super) fn way_of(key: Keysym) -> Option<Way> {
     Some(match key {
         Keysym::Tab => Way::Next,
         Keysym::ISO_Left_Tab => Way::Previous,

@@ -1,5 +1,7 @@
 //! Finds the part of the desktop the keyboard goes to next.
 
+use std::cmp::Ordering;
+
 use rtk::{Point, Rect};
 
 use crate::targets::{Target, Targets};
@@ -24,8 +26,16 @@ fn reachable(targets: &Targets, is_wanted: impl Fn(Target) -> bool) -> Vec<(Rect
     found
 }
 
+/// How good a part is as the next one, where a smaller value is better.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+struct Distance {
+    /// Whether the way to the left or right leads to another row.
+    leaves_row: bool,
+    length: f32,
+}
+
 /// Returns how far a part lies in a direction, or nothing when it is not there.
-fn distance(from: Rect, to: Rect, way: Way) -> Option<f32> {
+fn distance(from: Rect, to: Rect, way: Way) -> Option<Distance> {
     // A part that is a little aside but close comes before one straight ahead that is far away.
     const GAP_WEIGHT: f32 = 3.0;
     // Among parts that are equally close, the one whose middle is closest wins.
@@ -41,7 +51,10 @@ fn distance(from: Rect, to: Rect, way: Way) -> Option<f32> {
         Way::Down => (down, right, gap_right),
         Way::Next | Way::Previous => return None,
     };
-    (ahead >= 1.0).then(|| ahead + gap.max(0.0) * GAP_WEIGHT + aside.abs() * MIDDLE_WEIGHT)
+    (ahead >= 1.0).then(|| Distance {
+        leaves_row: matches!(way, Way::Left | Way::Right) && gap >= 0.0,
+        length: ahead + gap.max(0.0) * GAP_WEIGHT + aside.abs() * MIDDLE_WEIGHT,
+    })
 }
 
 /// Returns the part after the current one in a direction, or a first one when there is no current one.
@@ -69,7 +82,7 @@ pub fn next(
             let in_way = parts
                 .iter()
                 .filter_map(|(rect, target)| Some((distance(from, *rect, way)?, *target)));
-            let closest = in_way.min_by(|(one, _), (other, _)| one.total_cmp(other));
+            let closest = in_way.min_by(|(one, _), (other, _)| one.partial_cmp(other).unwrap_or(Ordering::Equal));
             return closest.map(|(_, target)| target);
         }
     };
@@ -121,6 +134,16 @@ mod tests {
             next(&targets, Some(Target::App(1)), Way::Down, |_| true),
             Some(Target::App(2))
         );
+    }
+
+    #[test]
+    fn left_stays_in_the_row_when_something_is_there() {
+        let mut targets = Targets::default();
+        targets.add(Rect::new(250.0, 0.0, 80.0, 80.0), Target::App(0));
+        targets.add(Rect::new(0.0, 100.0, 100.0, 40.0), Target::App(1));
+        targets.add(Rect::new(120.0, 100.0, 480.0, 40.0), Target::App(2));
+        let left = next(&targets, Some(Target::App(2)), Way::Left, |_| true);
+        assert_eq!(left, Some(Target::App(1)));
     }
 
     #[test]

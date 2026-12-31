@@ -8,6 +8,7 @@ publish = false
 default-run = "runome-shell"
 
 [dependencies]
+async-io = "2"
 futures = "0.3"
 jiff = "1.1.1"
 nix = { version = "0.31", features = ["user"] }

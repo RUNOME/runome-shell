@@ -94,6 +94,11 @@ impl Row {
     }
 }
 
+/// How far a menu moves while it opens.
+const MENU_RISE: f32 = 6.0;
+/// Where a menu below something comes from.
+pub const MENU_ORIGIN: Point = Point::new(0.0, -MENU_RISE);
+
 /// Where a menu opens.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Anchor {
@@ -392,6 +397,20 @@ impl ContextMenu {
     }
 
     /// Returns whether the menu belongs to a screen.
+    pub fn anchor(&self) -> Anchor {
+        self.anchor
+    }
+
+    /// Returns where the menu comes from when it opens, seen from its place.
+    pub fn origin(&self) -> Point {
+        match self.anchor {
+            Anchor::Pointer(_) => MENU_ORIGIN,
+            Anchor::Beside(_, Edge::Left) => Point::new(-MENU_RISE, 0.0),
+            Anchor::Beside(_, Edge::Right) => Point::new(MENU_RISE, 0.0),
+            Anchor::Beside(_, Edge::Bottom) => Point::new(0.0, MENU_RISE),
+        }
+    }
+
     pub fn is_on(&self, screen: Rect) -> bool {
         screen.contains(match self.anchor {
             Anchor::Pointer(at) => at,

@@ -23,8 +23,11 @@ pub const SHOW_IN_FILES: &str = "show-in-files";
 /// The numbers of the messages of the desktop itself, which programs never reach because theirs count up from one.
 pub const SCREENSHOT_ID: u32 = u32::MAX;
 pub const RECORDING_ID: u32 = SCREENSHOT_ID - 1;
+pub const EYE_BREAK_ID: u32 = RECORDING_ID - 1;
+pub const MOVE_BREAK_ID: u32 = RECORDING_ID - 2;
+pub const SCREEN_LIMIT_ID: u32 = RECORDING_ID - 3;
 /// The first of the messages about programs without a window, which count down.
-pub const FIRST_BACKGROUND_ID: u32 = RECORDING_ID - 1;
+pub const FIRST_BACKGROUND_ID: u32 = RECORDING_ID - 4;
 
 /// Returns what the user can do with a file that was just saved.
 pub fn file_actions() -> Vec<Action> {
