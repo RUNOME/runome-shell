@@ -59,6 +59,7 @@ struct PreviewWindow {
     frame: Rect,
     app_id: String,
     title: String,
+    is_on_all_workspaces: bool,
 }
 
 /// The windows of one workspace or screen and how they are shown.
@@ -81,6 +82,7 @@ fn preview_window(compositor: &Compositor, window: &ManagedWindow) -> PreviewWin
         frame: to_rect(compositor.place_of(window)),
         app_id: window.app_id(),
         title: window.title(),
+        is_on_all_workspaces: window.is_on_all_workspaces(),
     }
 }
 
@@ -344,14 +346,27 @@ impl Overview {
         let scroll = self.scroll.value(context.now);
         let count = context.compositor.workspaces().count();
         let is_open = self.is_open();
+        // Windows that belong to every workspace stay where they are while the workspaces slide by.
+        let is_sliding = stage == stage::DESKTOP && scroll.fract() != 0.0;
+        if is_sliding {
+            for window in context.compositor.windows().rev() {
+                if window.is_on_all_workspaces() && !window.is_minimized() {
+                    scene.window(window.id(), to_rect(context.compositor.place_of(window)));
+                }
+            }
+        }
         for index in 0..count {
             let offset = index as f32 - scroll;
-            if offset.abs() > VISIBLE_NEIGHBORS {
+            let mut rect = layout.workspace(offset, stage);
+            if stage > stage::WINDOWS {
+                rect = rect.interpolate(&layout.workspace_in_row(index, count), stage - stage::WINDOWS);
+            } else if offset.abs() > VISIBLE_NEIGHBORS {
                 continue;
             }
-            let rect = layout.workspace(offset, stage);
+            let mut windows = workspace_windows(index, stage, context.compositor);
+            windows.retain(|window| !(is_sliding && window.is_on_all_workspaces));
             let previews = Previews {
-                windows: workspace_windows(index, stage, context.compositor),
+                windows,
                 screen: layout.screen,
                 picture: rect,
                 // Previews are arranged in the shape the workspace has when the windows are picked.
@@ -507,7 +522,7 @@ impl Overview {
 fn workspace_windows(workspace: usize, stage: f32, compositor: &Compositor) -> Vec<PreviewWindow> {
     compositor
         .windows()
-        .filter(|window| window.workspace() == workspace)
+        .filter(|window| window.workspace() == workspace || window.is_on_all_workspaces())
         // A window on another screen may still reach into this one, but has no preview here.
         .filter(|window| stage == stage::DESKTOP || compositor.is_on_main_screen(window))
         .filter(|window| stage > stage::DESKTOP || !window.is_minimized())

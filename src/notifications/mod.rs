@@ -17,6 +17,23 @@ pub use tray::{Surroundings, Tray};
 
 /// What a click on the message itself does, by the rules of the notification service.
 pub const DEFAULT_ACTION: &str = "default";
+/// Shows the file that a message is about in its folder.
+pub const SHOW_IN_FILES: &str = "show-in-files";
+
+/// The numbers of the messages of the desktop itself, which programs never reach because theirs count up from one.
+pub const SCREENSHOT_ID: u32 = u32::MAX;
+pub const RECORDING_ID: u32 = SCREENSHOT_ID - 1;
+/// The first of the messages about programs without a window, which count down.
+pub const FIRST_BACKGROUND_ID: u32 = RECORDING_ID - 1;
+
+/// Returns what the user can do with a file that was just saved.
+pub fn file_actions() -> Vec<Action> {
+    let action = |key: &str, label: &str| Action {
+        key: key.to_owned(),
+        label: label.to_owned(),
+    };
+    vec![action(DEFAULT_ACTION, ""), action(SHOW_IN_FILES, "Show in Files")]
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Urgency {
@@ -76,4 +93,30 @@ pub enum CloseReason {
     Expired = 1,
     Dismissed = 2,
     ClosedByProgram = 3,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_file_gets_one_button() {
+        let message = Notification {
+            id: SCREENSHOT_ID,
+            app_name: String::new(),
+            app_id: None,
+            icon: String::new(),
+            image: None,
+            title: String::new(),
+            body: String::new(),
+            actions: file_actions(),
+            urgency: Urgency::Normal,
+            is_transient: false,
+            is_resident: false,
+            arrived: Timestamp::now(),
+        };
+        assert!(message.has_default_action());
+        let keys: Vec<_> = message.buttons().map(|action| action.key.as_str()).collect();
+        assert_eq!(keys, [SHOW_IN_FILES]);
+    }
 }

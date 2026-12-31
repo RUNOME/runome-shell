@@ -171,7 +171,11 @@ pub fn place(dialog: &Texture, size: Size, screen: Size, shade: &Texture, scene:
     for (button, target) in buttons(size) {
         scene.target(button.translated(rect.x, rect.y), target);
     }
-    // The shade covers everything, so nothing behind the dialog can be clicked.
+    shade_screen(screen, shade, scene);
+}
+
+/// Darkens everything behind a dialog, where nothing can be clicked.
+pub fn shade_screen(screen: Size, shade: &Texture, scene: &mut Scene) {
     scene.picture(shade, Rect::from_size(screen), SHADE_OPACITY);
     scene.target(Rect::from_size(screen), Target::Surface);
 }

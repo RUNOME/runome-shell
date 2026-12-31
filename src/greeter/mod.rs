@@ -13,7 +13,7 @@ use rtk::{Point, Rect, Size};
 use tracing::error;
 
 use crate::{
-    background::Background,
+    background::{Background, Chosen},
     greeter::{
         conversation::{Conversation, Stage},
         link::ManagerLink,
@@ -50,7 +50,7 @@ impl Greeter {
             link: None,
             conversation: Conversation::new(),
             is_desktop_list_open: false,
-            background: Background::new(None),
+            background: Background::new(Chosen::Plain),
             painter: Painter::new(),
             keyboard: ScreenKeyboard::default(),
             pictures: Pictures::default(),

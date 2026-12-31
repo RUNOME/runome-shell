@@ -1,13 +1,11 @@
 //! The wallpaper and what is behind the overview.
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+use std::{collections::HashMap, path::PathBuf};
 
+use rlibadwaita::draw_dunes;
 use rmutter::Texture;
-use rtk::Pixmap;
-use rtk::{Canvas, Color, Rect, Size, icons::load_bitmap};
+use rtk::{Canvas, Color, Pixmap, Rect, Size, icons::load_bitmap};
+use runome_settings_daemon::settings;
 
 use crate::painter::{Cached, Look, Painter};
 
@@ -16,15 +14,42 @@ const WORKSPACE_RADIUS: f32 = 30.0;
 const DESKTOP_COLOR: Color = Color::from_rgb(0x3d_3d_42);
 pub const OVERVIEW_COLOR: Color = Color::from_rgb(0x26_26_2a);
 
+/// What is drawn behind the windows.
+enum Motif {
+    Dunes,
+    Color,
+    Picture(Pixmap),
+}
+
 pub struct Background {
-    picture: Option<Pixmap>,
-    file: Option<PathBuf>,
+    motif: Motif,
+    /// What the motif was made from.
+    chosen: Chosen,
     square: Cached<(Look, Size)>,
     /// The pictures on the other screens, by where they start and whether their corners are round.
     elsewhere: HashMap<(i32, i32, bool), Cached<(Look, Size)>>,
     rounded: Cached<(Look, Size)>,
     backdrop: Texture,
     shade: Texture,
+}
+
+/// What the user wants to see behind the windows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Chosen {
+    /// The drawing that comes with the desktop.
+    Standard,
+    Plain,
+    Picture(PathBuf),
+}
+
+impl From<settings::Background<'_>> for Chosen {
+    fn from(background: settings::Background) -> Self {
+        match background {
+            settings::Background::Standard => Self::Standard,
+            settings::Background::Plain => Self::Plain,
+            settings::Background::Picture(file) => Self::Picture(file.to_owned()),
+        }
+    }
 }
 
 /// Returns the rectangle a picture needs to cover an area without being stretched.
@@ -37,11 +62,16 @@ fn covering(picture: Size, area: Size) -> Rect {
 }
 
 impl Background {
-    /// Uses a picture file, or a plain color without one.
-    pub fn new(file: Option<&Path>) -> Self {
+    pub fn new(chosen: Chosen) -> Self {
+        let motif = match &chosen {
+            Chosen::Plain => Motif::Color,
+            Chosen::Standard => Motif::Dunes,
+            // A picture that was deleted leaves no gray screen behind.
+            Chosen::Picture(file) => load_bitmap(file).map_or(Motif::Dunes, Motif::Picture),
+        };
         Self {
-            picture: file.and_then(load_bitmap),
-            file: file.map(Path::to_owned),
+            motif,
+            chosen,
             square: Cached::default(),
             elsewhere: HashMap::new(),
             rounded: Cached::default(),
@@ -50,10 +80,10 @@ impl Background {
         }
     }
 
-    /// Changes the picture unless it is already in use.
-    pub fn set_file(&mut self, file: Option<&Path>) {
-        if self.file.as_deref() != file {
-            *self = Self::new(file);
+    /// Changes what is shown unless it is already in use.
+    pub fn show(&mut self, chosen: Chosen) {
+        if self.chosen != chosen {
+            *self = Self::new(chosen);
         }
     }
 
@@ -63,19 +93,19 @@ impl Background {
         } else {
             (&mut self.square, 0.0)
         };
-        let picture = self.picture.as_ref();
-        cache.get((painter.look, screen), |_| draw(picture, screen, radius, painter))
+        let motif = &self.motif;
+        cache.get((painter.look, screen), |_| draw(motif, screen, radius, painter))
     }
 
     /// Returns the picture for a screen without the panel.
     pub fn wallpaper_elsewhere(&mut self, screen: Rect, has_round_corners: bool, painter: &Painter) -> Texture {
-        let picture = self.picture.as_ref();
+        let motif = &self.motif;
         let radius = if has_round_corners { WORKSPACE_RADIUS } else { 0.0 };
         self.elsewhere
             .entry((screen.x as i32, screen.y as i32, has_round_corners))
             .or_default()
             .get((painter.look, screen.size()), |_| {
-                draw(picture, screen.size(), radius, painter)
+                draw(motif, screen.size(), radius, painter)
             })
     }
 
@@ -89,14 +119,16 @@ impl Background {
     }
 }
 
-fn draw(picture: Option<&Pixmap>, screen: Size, radius: f32, painter: &Painter) -> Texture {
+fn draw(motif: &Motif, screen: Size, radius: f32, painter: &Painter) -> Texture {
     let mut canvas = painter.canvas(screen);
-    match picture {
-        Some(picture) => {
+    let area = Rect::from_size(screen);
+    match motif {
+        Motif::Picture(picture) => {
             let size = Size::new(picture.width() as f32, picture.height() as f32);
             canvas.draw_picture(picture, covering(size, screen));
         }
-        None => canvas.fill(Rect::from_size(screen), DESKTOP_COLOR),
+        Motif::Dunes => draw_dunes(&mut canvas, area, painter.look.scheme),
+        Motif::Color => canvas.fill(area, DESKTOP_COLOR),
     }
     canvas.clip_corners(radius);
     Texture::new(&canvas)

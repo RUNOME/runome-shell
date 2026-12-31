@@ -2,50 +2,110 @@
 
 use rmutter::{KeyPress, Keysym, Texture};
 use rtk::{
-    Align, Rect, Size, TextStyle,
-    apps::{is_in_path, split_command},
+    Align, Rect, Size, TextStyle, Weight,
+    apps::{complete_program, is_in_path, split_command},
 };
 
 use crate::{
-    dialog_parts::{self, BUTTON_HEIGHT, Buttons, PADDING, Spoken, TITLE_HEIGHT},
-    painter::{Cached, Look, Painter, SMALL_TEXT_SIZE},
-    prompt::{Entered, FIELD_SIZE, draw_field},
+    dialog_parts::{self, PADDING, RADIUS, Spoken, TITLE_HEIGHT},
+    painter::{Cached, Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
     scene::Scene,
-    targets::Target,
 };
 
 const TITLE: &str = "Run a Command";
-const SIZE: Size = Size::new(420.0, 236.0);
+const HINT: &str = "Press ESC to close";
+const SIZE: Size = Size::new(400.0, 184.0);
+const TITLE_TEXT_SIZE: f32 = 19.0;
+const FIELD_HEIGHT: f32 = 42.0;
+const FIELD_RADIUS: f32 = 9.0;
+const FIELD_LINE_WIDTH: f32 = 2.0;
+const FIELD_MARGIN: f32 = 12.0;
 const MESSAGE_HEIGHT: f32 = 28.0;
+const SPACING: f32 = 14.0;
 /// Longer lines do not come from a person.
 const MAX_CHARACTERS: usize = 1000;
+/// Older commands are forgotten.
+const MAX_COMMANDS: usize = 100;
+
+/// The commands that ran before, the last one at the end.
+#[derive(Clone, Debug, Default)]
+pub struct EarlierCommands(Vec<String>);
+
+impl EarlierCommands {
+    /// Adds a command, or moves it to the end if it ran before.
+    pub fn add(&mut self, command: &str) {
+        self.0.retain(|earlier| earlier != command);
+        self.0.push(command.to_owned());
+        if self.0.len() > MAX_COMMANDS {
+            self.0.remove(0);
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct RunDialog {
     text: String,
     message: &'static str,
-    picture: Cached<(Look, String, &'static str, Option<Target>)>,
+    earlier: EarlierCommands,
+    /// How many commands the user went back.
+    steps_back: usize,
+    picture: Cached<(Look, String, &'static str)>,
 }
 
 impl RunDialog {
+    pub fn new(earlier: EarlierCommands) -> Self {
+        Self {
+            earlier,
+            ..Self::default()
+        }
+    }
+
     pub fn key(&mut self, press: KeyPress) {
         self.message = "";
-        if press.key == Keysym::BackSpace {
-            self.text.pop();
-        } else if let Some(character) = press.character.filter(|character| !character.is_control())
-            && self.text.chars().count() < MAX_CHARACTERS
-        {
-            self.text.push(character);
+        match press.key {
+            Keysym::BackSpace => {
+                self.text.pop();
+            }
+            Keysym::Up => self.go_back_to(self.steps_back + 1),
+            Keysym::Down => self.go_back_to(self.steps_back.saturating_sub(1)),
+            Keysym::Tab => self.complete(),
+            _ => {
+                let letter = press.character.filter(|character| !character.is_control());
+                if let Some(letter) = letter.filter(|_| self.text.chars().count() < MAX_CHARACTERS) {
+                    self.text.push(letter);
+                }
+            }
+        }
+    }
+
+    /// Shows the command that ran so many commands ago, where zero is a new one.
+    fn go_back_to(&mut self, steps: usize) {
+        let commands = &self.earlier.0;
+        self.steps_back = steps.min(commands.len());
+        let shown = commands.len() - self.steps_back;
+        self.text = commands.get(shown).cloned().unwrap_or_default();
+    }
+
+    /// Finishes the name of the program as far as it is clear.
+    fn complete(&mut self) {
+        let is_program = !self.text.is_empty() && !self.text.contains([' ', '/']);
+        if let Some(name) = is_program.then(|| complete_program(&self.text)).flatten() {
+            self.text = name;
         }
     }
 
     /// Returns what the question says.
     pub fn spoken(&self) -> Spoken {
+        let note = if self.message.is_empty() { HINT } else { self.message };
         Spoken {
             field: Some(Spoken::text_field("Command", &self.text)),
-            note: self.message.to_owned(),
+            note: note.to_owned(),
             ..Spoken::new(TITLE, String::new(), "Run")
         }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
     }
 
     /// Returns the words of the command, or says why it cannot run.
@@ -59,43 +119,49 @@ impl RunDialog {
         None
     }
 
-    pub fn paint(
-        &mut self,
-        room: Size,
-        hovered: Option<Target>,
-        shade: &Texture,
-        painter: &mut Painter,
-        scene: &mut Scene,
-    ) {
-        let key = (
-            painter.look,
-            self.text.clone(),
-            self.message,
-            dialog_parts::hovered_button(hovered),
-        );
-        let texture = self.picture.get(key, |(_, text, message, hovered)| {
-            draw(text, message, *hovered, painter)
-        });
-        dialog_parts::place(&texture, SIZE, room, shade, scene);
+    pub fn paint(&mut self, room: Size, shade: &Texture, painter: &mut Painter, scene: &mut Scene) {
+        let key = (painter.look, self.text.clone(), self.message);
+        let texture = self.picture.get(key, |(_, text, message)| draw(text, message, painter));
+        scene.picture(&texture, dialog_parts::place_on(room, SIZE), 1.0);
+        dialog_parts::shade_screen(room, shade, scene);
     }
 }
 
-fn draw(text: &str, message: &str, hovered: Option<Target>, painter: &mut Painter) -> Texture {
-    let buttons = Buttons {
-        is_ready: !text.trim().is_empty(),
-        ..Buttons::confirm("Run")
-    };
-    let mut canvas = dialog_parts::draw_frame(SIZE, TITLE, buttons, hovered, painter);
+/// Returns as much of the end of a command as fits, because that is where the user types.
+fn shown_end(text: &str, mut fits: impl FnMut(&str) -> bool) -> &str {
+    let mut starts = text.char_indices().map(|(start, _)| start);
+    let start = starts.find(|start| fits(&text[*start..]));
+    start.map_or("", |start| &text[start..])
+}
+
+fn draw(text: &str, message: &str, painter: &mut Painter) -> Texture {
     let palette = painter.palette();
-    let field_x = (SIZE.width - FIELD_SIZE.width) / 2.0;
-    let field_y = PADDING + TITLE_HEIGHT + PADDING / 2.0;
-    let field = Rect::new(field_x, field_y, FIELD_SIZE.width, FIELD_SIZE.height);
-    let entered = Entered::Text(text.to_owned());
-    draw_field(&mut canvas, painter, field, &entered, "Command", palette);
-    let message_y = SIZE.height - PADDING - BUTTON_HEIGHT - MESSAGE_HEIGHT - PADDING / 2.0;
-    let place = Rect::new(PADDING, message_y, SIZE.width - PADDING * 2.0, MESSAGE_HEIGHT);
-    let style = TextStyle::new(SMALL_TEXT_SIZE, palette.dim_text).align(Align::Center);
-    painter.text.draw(&mut canvas, message, place, style);
+    let mut canvas = painter.popover(SIZE, RADIUS);
+    let inside = Rect::from_size(SIZE).inset(PADDING);
+    let (title, below) = inside.split_top(TITLE_HEIGHT);
+    let title_style = TextStyle::new(TITLE_TEXT_SIZE, palette.text)
+        .weight(Weight::Heavy)
+        .align(Align::Center);
+    painter.text.draw(&mut canvas, TITLE, title, title_style);
+
+    let field = Rect::new(below.x, below.y + SPACING, below.width, FIELD_HEIGHT);
+    canvas.fill_rounded(field, FIELD_RADIUS, palette.control);
+    canvas.stroke_rounded(field, FIELD_RADIUS, FIELD_LINE_WIDTH, palette.accent);
+    let entry = field.inset(FIELD_MARGIN);
+    let style = TextStyle::new(TEXT_SIZE, palette.text);
+    let shown = shown_end(text, |text| painter.text.measure(text, style).width <= entry.width);
+    painter.text.draw(&mut canvas, shown, entry, style);
+    let caret_x = (entry.x + painter.text.measure(shown, style).width).round();
+    canvas.fill(Rect::new(caret_x, entry.y, 1.0, entry.height), palette.text);
+
+    let (note, color) = if message.is_empty() {
+        (HINT, palette.dim_text)
+    } else {
+        (message, palette.error_text)
+    };
+    let place = Rect::new(field.x, field.bottom() + PADDING / 4.0, field.width, MESSAGE_HEIGHT);
+    let note_style = TextStyle::new(SMALL_TEXT_SIZE, color);
+    painter.text.draw(&mut canvas, note, place, note_style);
     Texture::new(&canvas)
 }
 
@@ -120,6 +186,32 @@ mod tests {
             typed("sh -c \"a b\"").command(),
             Some(vec!["sh".into(), "-c".into(), "a b".into()])
         );
+    }
+
+    fn press(dialog: &mut RunDialog, key: Keysym) {
+        dialog.key(KeyPress { key, character: None });
+    }
+
+    #[test]
+    fn earlier_commands_come_back_from_the_last_to_the_first() {
+        let mut earlier = EarlierCommands::default();
+        for command in ["one", "two", "one"] {
+            earlier.add(command);
+        }
+        let mut dialog = RunDialog::new(earlier);
+        let mut shown = Vec::new();
+        for key in [Keysym::Up, Keysym::Up, Keysym::Up, Keysym::Down, Keysym::Down] {
+            press(&mut dialog, key);
+            shown.push(dialog.text().to_owned());
+        }
+        assert_eq!(shown, ["one", "two", "two", "one", ""]);
+    }
+
+    #[test]
+    fn a_long_command_shows_its_end() {
+        assert_eq!(shown_end("ab", |text| text.len() <= 3), "ab");
+        assert_eq!(shown_end("abcdé", |text| text.len() <= 3), "dé");
+        assert_eq!(shown_end("", |_| true), "");
     }
 
     #[test]

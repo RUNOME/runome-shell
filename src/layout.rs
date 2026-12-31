@@ -79,12 +79,20 @@ impl OverviewLayout {
 
     /// Returns where a workspace is, counted from the one in view.
     pub fn workspace(&self, offset: f32, stage: f32) -> Rect {
-        let rect = if stage <= stage::WINDOWS {
-            self.screen.interpolate(&self.large, stage)
-        } else {
-            self.large.interpolate(&self.small, stage - stage::WINDOWS)
-        };
+        let rect = self.screen.interpolate(&self.large, stage.min(stage::WINDOWS));
         rect.translated(offset * (rect.width + WORKSPACE_SPACING), 0.0)
+    }
+
+    /// Returns where a workspace is in the row above the applications, which shows all of them.
+    pub fn workspace_in_row(&self, index: usize, count: usize) -> Rect {
+        let step = self.small.width + WORKSPACE_SPACING;
+        let row_width = step * count as f32 - WORKSPACE_SPACING;
+        // A long row gets smaller as a whole, with its gaps.
+        let factor = (self.grid.width / row_width).min(1.0);
+        let center = self.small.center();
+        let x = center.x + (index as f32 * step - row_width / 2.0) * factor;
+        let height = self.small.height * factor;
+        Rect::new(x, center.y - height / 2.0, self.small.width * factor, height)
     }
 }
 
@@ -178,9 +186,12 @@ mod tests {
             let layout = OverviewLayout::new(size, &DashStyle::IN_OVERVIEW);
             let free = DashStyle::IN_OVERVIEW.free_area(size);
             let windows = layout.workspace(0.0, stage::WINDOWS);
-            let small = layout.workspace(0.0, stage::APPS);
             assert!(windows.y >= layout.search.bottom() && windows.bottom() <= free.bottom());
-            assert!(small.y >= layout.search.bottom() && small.bottom() <= layout.grid.y);
+            for count in [1, 2, 9, 100] {
+                let [first, last] = [0, count - 1].map(|index| layout.workspace_in_row(index, count));
+                assert!(first.y >= layout.search.bottom() && first.bottom() <= layout.grid.y);
+                assert!(first.x >= free.x - 1.0 && last.right() <= free.right() + 1.0);
+            }
             assert!(layout.grid.bottom() <= free.bottom());
         }
     }

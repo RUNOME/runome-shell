@@ -1,7 +1,11 @@
 //! The lists that open inside of the system menu.
 
 use runome_settings_daemon::client::{
-    bluetooth::BluetoothDevice, power_mode::PowerMode, sound::SoundDevice, tunnels::Tunnel, wifi::Network,
+    bluetooth::BluetoothDevice,
+    power_mode::PowerMode,
+    sound::SoundDevice,
+    tunnels::Tunnel,
+    wifi::{Network, WifiState},
 };
 
 use crate::{
@@ -18,6 +22,7 @@ const MAX_NETWORKS: usize = 8;
 pub enum RowAction {
     Speaker(SoundDevice),
     Network(Network),
+    StopHotspot,
     Device(BluetoothDevice),
     Tunnel(Tunnel),
     PowerMode(PowerMode),
@@ -76,6 +81,14 @@ fn leave_rows(has_session: bool) -> Vec<Row> {
             ..log_out
         },
     ]
+}
+
+/// Lists the networks to join, or the way to end the network that this computer makes itself.
+fn wireless_rows(state: &WifiState) -> Vec<Row> {
+    if state.hotspot.is_some() {
+        return vec![Row::new("Turn Off Hotspot", RowAction::StopHotspot)];
+    }
+    network_rows(&state.networks)
 }
 
 fn network_rows(networks: &[Network]) -> Vec<Row> {
@@ -157,7 +170,7 @@ pub fn list(kind: SubMenu, devices: Option<&Devices>, has_session: bool, has_set
             let symbol = "network-wireless-signal-excellent-symbolic";
             let is_on = devices.network.state().is_on;
             let state = devices.wifi.as_ref().map(|wifi| wifi.state());
-            let rows = state.map(|state| network_rows(&state.networks)).unwrap_or_default();
+            let rows = state.map(wireless_rows).unwrap_or_default();
             let hint = match (is_on, rows.is_empty()) {
                 (false, _) => Some("Wi-Fi is off"),
                 (true, true) => Some("Searching for networks…"),
@@ -205,6 +218,8 @@ pub fn list(kind: SubMenu, devices: Option<&Devices>, has_session: bool, has_set
 
 #[cfg(test)]
 mod tests {
+    use runome_settings_daemon::client::wifi::Hotspot;
+
     use super::*;
 
     #[test]
@@ -215,6 +230,17 @@ mod tests {
         };
         assert_eq!(names(false), ["Log Out…"]);
         assert_eq!(names(true), ["Suspend", "Restart…", "Power Off…", "Log Out…"]);
+    }
+
+    #[test]
+    fn a_hotspot_takes_the_place_of_the_networks() {
+        let mut state = WifiState {
+            networks: vec![Network::default()],
+            ..WifiState::default()
+        };
+        assert!(matches!(wireless_rows(&state)[0].action, RowAction::Network(_)));
+        state.hotspot = Some(Hotspot::default());
+        assert_eq!(wireless_rows(&state)[0].action, RowAction::StopHotspot);
     }
 
     #[test]

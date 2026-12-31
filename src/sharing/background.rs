@@ -13,12 +13,10 @@ use serde::Serialize;
 use zbus::{ObjectServer, OwnedObjectPath, Type, Variant, as_variant::optional, object_server::SignalEmitter};
 
 use super::portal::{CHOSEN, PortalLink, Reporter, SharingEvent, answered};
-use crate::notifications::{self, Action, Notification, Urgency};
+use crate::notifications::{self, Action, FIRST_BACKGROUND_ID, Notification, Urgency};
 
 const ALLOW: &str = "allow";
 const FORBID: &str = "forbid";
-/// The number of the first message, which programs never reach because theirs count up from one.
-const FIRST_NOTIFICATION_ID: u32 = u32::MAX - 1;
 
 /// What a program does, in the numbers of the portal, where one without a window is not listed.
 const HAS_WINDOW: u32 = 1;
@@ -90,10 +88,10 @@ impl Background {
     /// Keeps a request and returns the message that asks the user.
     pub(super) fn ask(&mut self, request: BackgroundRequest, icon: String) -> Notification {
         let is_used = |id: &u32| self.waiting.iter().any(|(other, _)| other == id);
-        let id = (0..=FIRST_NOTIFICATION_ID)
+        let id = (0..=FIRST_BACKGROUND_ID)
             .rev()
             .find(|id| !is_used(id))
-            .unwrap_or(FIRST_NOTIFICATION_ID);
+            .unwrap_or(FIRST_BACKGROUND_ID);
         let action = |key: &str, label: &str| Action {
             key: key.to_owned(),
             label: label.to_owned(),

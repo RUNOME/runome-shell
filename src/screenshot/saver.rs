@@ -17,15 +17,13 @@ use rtk::{Pixmap, Point, Rect, icons::encode_png, uri::file_uri};
 use tracing::{error, info};
 
 use crate::{
-    notifications::{Action, DEFAULT_ACTION, Notification, Urgency},
+    notifications::{Notification, SCREENSHOT_ID, Urgency, file_actions},
     recording::{free_name, user_folder},
 };
 
 /// The longest side of the picture in the message.
 const PREVIEW_PX: u32 = 96;
 const PIXEL_BYTES: usize = 4;
-/// A number no program gets, so a new message replaces the last one.
-pub const NOTIFICATION_ID: u32 = u32::MAX;
 
 /// A picture that was saved.
 pub struct Saved {
@@ -181,10 +179,7 @@ pub fn notification(result: &mut io::Result<Saved>) -> Notification {
     let mut actions = Vec::new();
     let (title, body, image) = match result {
         Ok(saved) => {
-            actions.push(Action {
-                key: DEFAULT_ACTION.to_owned(),
-                label: String::new(),
-            });
+            actions = file_actions();
             (
                 "Screenshot Captured",
                 "You can paste the image from the clipboard".to_owned(),
@@ -194,7 +189,7 @@ pub fn notification(result: &mut io::Result<Saved>) -> Notification {
         Err(error) => ("The Screenshot Was Not Saved", error.to_string(), None),
     };
     Notification {
-        id: NOTIFICATION_ID,
+        id: SCREENSHOT_ID,
         app_name: "Screen Capture".to_owned(),
         app_id: None,
         icon: "applets-screenshooter".to_owned(),

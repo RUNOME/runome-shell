@@ -44,7 +44,7 @@ use tracing::{debug, error, warn};
 use self::shortcuts::{ShortcutState, layout_letters};
 use crate::{
     app_grid::{self, DraggedApp, GridItem},
-    background::Background,
+    background::{Background, Chosen},
     bindings::bindings,
     context_menu::{Anchor, ContextMenu, MenuCommand},
     dash::{Dash, DashContext, DashStyle, Edge, Presence},
@@ -59,14 +59,15 @@ use crate::{
     login::{LoginEvent, LoginWatch},
     menus::{CalendarContent, Menu, Menus, message_area},
     notifications::{
-        self, Cards, CloseReason, DEFAULT_ACTION, ListView, Notification, NotificationEvent, NotificationServer, Tray,
+        self, Cards, CloseReason, DEFAULT_ACTION, ListView, Notification, NotificationEvent, NotificationServer,
+        RECORDING_ID, SCREENSHOT_ID, SHOW_IN_FILES, Tray,
     },
     overview::{Overview, OverviewContext, SETTINGS_APP},
     painter::{Cached, Look, Painter},
     panel::{ClockStyle, Notice, Panel, PanelContent, clock_text},
     permission::Permissions,
     recording::{self, Recorder},
-    run_dialog::RunDialog,
+    run_dialog::{EarlierCommands, RunDialog},
     scene::Scene,
     screen_keyboard::{self, Need, Presser, ScreenKeyboard},
     screenshot::{self, Screenshots},
@@ -128,6 +129,7 @@ pub struct RunomeShell {
     /// The menu of a right click.
     context_menu: Option<ContextMenu>,
     run_dialog: Option<RunDialog>,
+    earlier_commands: EarlierCommands,
     switcher: Switcher,
     shortcuts: ShortcutState,
     snap_preview: Cached<(Look, Size)>,
@@ -207,6 +209,23 @@ fn input_method_command(id: &str) -> Vec<String> {
         warn!(id, "The chosen input method is not installed");
     }
     chosen.map(App::command).unwrap_or_default()
+}
+
+/// Returns the command that shows a file in its folder.
+fn command_to_show(file: &Path) -> Vec<String> {
+    ["rnautilus", "--select", &file.to_string_lossy()]
+        .map(str::to_owned)
+        .into()
+}
+
+/// Returns the command of the usual application for a file, or shows it in its folder when there is none.
+fn command_to_open(file: &Path) -> Vec<String> {
+    let apps = FileApps::load();
+    let kind = apps.kind_of(file);
+    let app = apps.for_kind(&kind).first().copied();
+    let command = app.and_then(|app| app.commands_for(&[file.to_owned()]).pop());
+    let words = command.and_then(|words| words.into_iter().map(|word| word.into_string().ok()).collect());
+    words.unwrap_or_else(|| command_to_show(file))
 }
 
 fn screen_preference(chosen: &ScreenSettings) -> ScreenPreference {
@@ -297,7 +316,7 @@ impl RunomeShell {
             app_files: EntryFiles::find(),
             apps: AppSystem::load(),
             was_overview_open: false,
-            background: Background::new(wallpaper),
+            background: Background::new(wallpaper.map_or(Chosen::Standard, |file| Chosen::Picture(file.to_owned()))),
             panel: Panel::default(),
             menus: Menus::default(),
             system_menu: SystemMenu::default(),
@@ -312,6 +331,7 @@ impl RunomeShell {
             is_in_corner: false,
             context_menu: None,
             run_dialog: None,
+            earlier_commands: EarlierCommands::default(),
             switcher: Switcher::default(),
             shortcuts: ShortcutState::default(),
             snap_preview: Cached::default(),
@@ -653,6 +673,11 @@ impl RunomeShell {
             RowAction::Leave(ending) => self.ask_to_leave(ending),
             RowAction::Settings(page) => self.open_settings_page(compositor, page),
             RowAction::Network(network) => self.join_network(compositor, network),
+            RowAction::StopHotspot => {
+                if let Some(wifi) = self.devices.as_mut().and_then(|devices| devices.wifi.as_mut()) {
+                    wifi.request(WifiRequest::StopHotspot);
+                }
+            }
             RowAction::Speaker(speaker) => {
                 if let Some(devices) = &mut self.devices {
                     devices.sound.use_device(Direction::Output, &speaker);
@@ -765,7 +790,7 @@ impl RunomeShell {
         };
         set_reduced_motion(settings.has_reduced_motion);
         if !self.has_own_wallpaper {
-            self.background.set_file(settings.wallpaper_file());
+            self.background.show(settings.background().into());
         }
         let dash = DashStyle::new(settings);
         self.dash.set_style(dash);
@@ -886,7 +911,7 @@ impl RunomeShell {
         while let Some(mut result) = self.screenshots.saved() {
             if let Ok(saved) = &result {
                 compositor.copy("image/png", saved.png.clone());
-                self.saved_files.insert(screenshot::NOTIFICATION_ID, saved.file.clone());
+                self.saved_files.insert(SCREENSHOT_ID, saved.file.clone());
             }
             for old in self.tray.add(screenshot::notification(&mut result), now) {
                 self.report_closed(old, CloseReason::Expired);
@@ -909,7 +934,7 @@ impl RunomeShell {
             return;
         };
         if let Ok(file) = &result {
-            self.saved_files.insert(recording::NOTIFICATION_ID, file.clone());
+            self.saved_files.insert(RECORDING_ID, file.clone());
         }
         for old in self.tray.add(recording::notification(&result), now) {
             self.report_closed(old, CloseReason::Expired);
@@ -1201,10 +1226,8 @@ impl RunomeShell {
     /// Goes to what the message is about.
     fn open_notification(&mut self, compositor: &mut Compositor, id: u32) {
         if let Some(file) = self.saved_files.remove(&id) {
-            let show = ["rnautilus", "--select", &file.to_string_lossy()].map(str::to_owned);
-            compositor.launch(&show);
-            self.close_notification(id, CloseReason::Dismissed);
-            self.menu = None;
+            compositor.launch(&command_to_open(&file));
+            self.dismiss_notification(id);
             return;
         }
         let Some(notification) = self.tray.find(id) else {
@@ -1227,17 +1250,28 @@ impl RunomeShell {
         if has_action {
             self.react(id, DEFAULT_ACTION);
         } else {
-            self.close_notification(id, CloseReason::Dismissed);
-            self.menu = None;
+            self.dismiss_notification(id);
         }
     }
 
-    fn press_notification_button(&mut self, id: u32, index: usize) {
+    fn dismiss_notification(&mut self, id: u32) {
+        self.close_notification(id, CloseReason::Dismissed);
+        self.menu = None;
+    }
+
+    fn press_notification_button(&mut self, compositor: &mut Compositor, id: u32, index: usize) {
         let action = self
             .tray
             .find(id)
             .and_then(|message| message.buttons().nth(index).cloned());
-        if let Some(action) = action {
+        let Some(action) = action else {
+            return;
+        };
+        let file = self.saved_files.get(&id).filter(|_| action.key == SHOW_IN_FILES);
+        if let Some(file) = file {
+            compositor.launch(&command_to_show(file));
+            self.dismiss_notification(id);
+        } else {
             self.react(id, &action.key);
         }
     }
@@ -1535,6 +1569,7 @@ impl RunomeShell {
             MenuCommand::Move(id) => compositor.move_with_pointer(id),
             MenuCommand::Resize(id) => compositor.resize_with_pointer(id),
             MenuCommand::SetAbove(id, is_above) => compositor.set_above(id, is_above),
+            MenuCommand::SetOnAllWorkspaces(id, is_on_all) => compositor.set_on_all_workspaces(id, is_on_all),
             MenuCommand::MoveToWorkspace(id, workspace) => {
                 compositor.move_to_workspace(id, workspace);
                 compositor.activate_window(id);
@@ -1612,7 +1647,7 @@ impl RunomeShell {
             Target::Notification(id) => self.open_notification(compositor, id),
             Target::CloseNotification(id) => self.close_notification(id, CloseReason::Dismissed),
             Target::ExpandNotification(id) => self.cards.toggle(id),
-            Target::NotificationAction { id, index } => self.press_notification_button(id, index),
+            Target::NotificationAction { id, index } => self.press_notification_button(compositor, id, index),
             Target::ClearNotifications => self.clear_notifications(),
             Target::DoNotDisturb => self.toggle_do_not_disturb(),
             Target::DialogCancel => self.close_question(),
@@ -1840,6 +1875,7 @@ impl RunomeShell {
             sharing.confirm(compositor);
         } else if let Some(dialog) = &mut self.run_dialog {
             if let Some(command) = dialog.command() {
+                self.earlier_commands.add(dialog.text().trim());
                 compositor.launch(&command);
                 self.run_dialog = None;
             }
@@ -2129,7 +2165,7 @@ impl Shell for RunomeShell {
         }
         if let Some(dialog) = &mut self.run_dialog {
             let shade = self.background.shade();
-            dialog.paint(room, self.hovered, &shade, &mut self.painter, &mut scene);
+            dialog.paint(room, &shade, &mut self.painter, &mut scene);
         }
         if let Some(permissions) = &mut self.permissions {
             let shade = self.background.shade();
@@ -2419,6 +2455,9 @@ impl Shell for RunomeShell {
         self.context_menu = match place {
             MenuPlace::Desktop => Some(ContextMenu::for_desktop(position)),
             MenuPlace::Window(id) => ContextMenu::for_window(compositor, id, position),
+            MenuPlace::FocusedWindow(id) => {
+                ContextMenu::for_window(compositor, id, position).map(ContextMenu::at_first)
+            }
         };
     }
 
@@ -2602,7 +2641,7 @@ impl Shell for RunomeShell {
             ShellAction::RunCommand => {
                 self.menu = None;
                 self.overview.hide();
-                self.run_dialog = Some(RunDialog::default());
+                self.run_dialog = Some(RunDialog::new(self.earlier_commands.clone()));
             }
             ShellAction::LogOut => self.ask_to_leave(Ending::LogOut),
             ShellAction::OpenPinned(place) => {

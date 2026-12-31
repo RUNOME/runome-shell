@@ -1,6 +1,6 @@
 //! The menu of a right click on an application, a window or the free desktop.
 
-use rmutter::{Compositor, Direction, Keysym, Placement, Texture, WindowId};
+use rmutter::{Compositor, Direction, Keysym, ManagedWindow, Placement, Texture, WindowId};
 use rtk::{Point, Rect, Size, TextStyle, Weight, apps::AppSystem};
 
 use crate::{
@@ -45,6 +45,7 @@ pub enum MenuCommand {
     Move(WindowId),
     Resize(WindowId),
     SetAbove(WindowId, bool),
+    SetOnAllWorkspaces(WindowId, bool),
     MoveToWorkspace(WindowId, usize),
     MoveToScreen(WindowId, Direction),
     Close(WindowId),
@@ -154,6 +155,17 @@ fn place(anchor: Anchor, size: Size, screen: Rect) -> Rect {
     .translated(screen.x, screen.y)
 }
 
+/// Returns the entries that take a window to the workspaces beside its own.
+fn workspace_rows(window: &ManagedWindow, count: usize) -> Vec<Row> {
+    let own = window.workspace();
+    let to = |label: &str, workspace| Row::entry(label, MenuCommand::MoveToWorkspace(window.id(), workspace));
+    let left = own
+        .checked_sub(1)
+        .map(|workspace| to("Move to Workspace Left", workspace));
+    let right = (own + 1 < count).then(|| to("Move to Workspace Right", own + 1));
+    left.into_iter().chain(right).collect()
+}
+
 impl Anchor {
     fn translated(self, x: f32, y: f32) -> Self {
         match self {
@@ -214,7 +226,10 @@ impl ContextMenu {
     /// The menu of a window, or nothing when the window is gone.
     pub fn for_window(compositor: &Compositor, id: WindowId, position: Point) -> Option<Self> {
         let window = compositor.window(id)?;
-        let mut arrange = vec![Row::entry("Hide", MenuCommand::Minimize(id))];
+        let mut rows = vec![
+            Row::entry("Take Screenshot", MenuCommand::TakePicture(id)),
+            Row::entry("Hide", MenuCommand::Minimize(id)),
+        ];
         if window.can_resize() {
             let is_floating = window.placement() == Placement::Floating;
             let (label, placement) = if is_floating {
@@ -222,43 +237,40 @@ impl ContextMenu {
             } else {
                 ("Restore", Placement::Floating)
             };
-            arrange.push(Row::entry(label, MenuCommand::Place(id, placement)));
-            arrange.push(Row::entry("Move", MenuCommand::Move(id)));
+            rows.push(Row::entry(label, MenuCommand::Place(id, placement)));
+            rows.push(Row::entry("Move", MenuCommand::Move(id)));
             if is_floating {
-                arrange.push(Row::entry("Resize", MenuCommand::Resize(id)));
+                rows.push(Row::entry("Resize", MenuCommand::Resize(id)));
             }
         } else {
-            arrange.push(Row::entry("Move", MenuCommand::Move(id)));
+            rows.push(Row::entry("Move", MenuCommand::Move(id)));
         }
-        let mut stay = vec![Row::Entry {
+        let is_everywhere = window.is_on_all_workspaces();
+        rows.push(Row::Entry {
             label: "Always on Top".to_owned(),
             command: MenuCommand::SetAbove(id, !window.is_above()),
             is_checked: window.is_above(),
-        }];
-        let workspace = window.workspace();
-        if let Some(previous) = workspace.checked_sub(1) {
-            stay.push(Row::entry(
-                "Move to Workspace Left",
-                MenuCommand::MoveToWorkspace(id, previous),
-            ));
-        }
-        if workspace + 1 < compositor.workspaces().count() {
-            stay.push(Row::entry(
-                "Move to Workspace Right",
-                MenuCommand::MoveToWorkspace(id, workspace + 1),
-            ));
+        });
+        rows.push(Row::Entry {
+            label: "Always on Visible Workspace".to_owned(),
+            command: MenuCommand::SetOnAllWorkspaces(id, !is_everywhere),
+            is_checked: is_everywhere,
+        });
+        if !is_everywhere {
+            rows.extend(workspace_rows(window, compositor.workspaces().count()));
         }
         let screens = SCREEN_LABELS
             .iter()
             .filter(|(_, direction)| compositor.has_screen_beside(window, *direction));
-        stay.extend(screens.map(|(label, direction)| Row::entry(*label, MenuCommand::MoveToScreen(id, *direction))));
-        let groups = [
-            vec![Row::entry("Take Screenshot", MenuCommand::TakePicture(id))],
-            arrange,
-            stay,
-            vec![Row::entry("Close", MenuCommand::Close(id))],
-        ];
+        rows.extend(screens.map(|(label, direction)| Row::entry(*label, MenuCommand::MoveToScreen(id, *direction))));
+        let groups = [rows, vec![Row::entry("Close", MenuCommand::Close(id))]];
         Some(Self::new(joined(groups), Anchor::Pointer(position)))
+    }
+
+    /// Starts at the first entry, for a menu that was opened with the keyboard.
+    pub fn at_first(mut self) -> Self {
+        self.selected = (0..self.rows.len()).find(|row| self.command(*row).is_some());
+        self
     }
 
     /// The menu of the free desktop.

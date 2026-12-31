@@ -4,16 +4,17 @@ use rmutter::{Texture, WindowId};
 use rtk::{Align, Point, Rect, Size, TextStyle, Weight};
 
 use crate::{
-    painter::{Cached, Look, Painter, TEXT_SIZE},
+    painter::{Cached, Look, Painter, SMALL_TEXT_SIZE},
     scene::Scene,
     screen_use::ScreenUse,
     shell::shortcuts::DesktopPart,
 };
 
 const ICON_SIZE: f32 = 96.0;
-const TILE_PADDING: f32 = 12.0;
-const PADDING: f32 = 18.0;
-const NAME_HEIGHT: f32 = 30.0;
+const TILE_PADDING: f32 = 14.0;
+const PADDING: f32 = 14.0;
+const NAME_HEIGHT: f32 = 26.0;
+const NAME_MARGIN: f32 = 4.0;
 const RADIUS: f32 = 32.0;
 /// Share of a tile that letters take instead of a picture.
 const LETTERS_SHARE: f32 = 0.4;
@@ -106,8 +107,8 @@ impl Switcher {
         let count = self.items.len() as f32;
         let room = (screen.width * MAX_WIDTH_SHARE - PADDING * 2.0) / count - TILE_PADDING * 2.0;
         let icon_size = ICON_SIZE.min(room.floor());
-        let tile = icon_size + TILE_PADDING * 2.0;
-        let size = Size::new(tile * count + PADDING * 2.0, tile + PADDING * 2.0 + NAME_HEIGHT);
+        let tile = tile_size(icon_size);
+        let size = Size::new(tile.width * count + PADDING * 2.0, tile.height + PADDING * 2.0);
         let content = Content {
             look: painter.look,
             items: self.items.clone(),
@@ -120,26 +121,33 @@ impl Switcher {
     }
 }
 
+/// Returns the room for a picture with its name below it.
+fn tile_size(icon_size: f32) -> Size {
+    Size::new(
+        icon_size + TILE_PADDING * 2.0,
+        icon_size + TILE_PADDING * 2.0 + NAME_HEIGHT,
+    )
+}
+
 fn draw(content: &Content, size: Size, painter: &mut Painter) -> Texture {
     let palette = painter.palette();
     let mut canvas = painter.popover(size, RADIUS);
-    let tile = content.icon_size + TILE_PADDING * 2.0;
+    let tile = tile_size(content.icon_size);
+    let name_style = TextStyle::new(SMALL_TEXT_SIZE, palette.text).align(Align::Center);
     for (index, item) in content.items.iter().enumerate() {
-        let rect = Rect::new(PADDING + index as f32 * tile, PADDING, tile, tile);
+        let rect = Rect::new(PADDING + index as f32 * tile.width, PADDING, tile.width, tile.height);
         if index == content.selected {
             canvas.fill_rounded(rect, TILE_RADIUS, palette.control_hover);
-            let style = TextStyle::new(TEXT_SIZE, palette.text)
-                .weight(Weight::Bold)
-                .align(Align::Center);
-            let name = Rect::new(
-                PADDING,
-                rect.bottom(),
-                size.width - PADDING * 2.0,
-                NAME_HEIGHT + PADDING / 2.0,
-            );
-            painter.text.draw(&mut canvas, &item.name, name, style);
         }
-        let place = rect.inset(TILE_PADDING);
+        let (picture, name) = rect.split_top(tile.width);
+        let name = Rect::new(
+            name.x + NAME_MARGIN,
+            name.y - TILE_PADDING / 2.0,
+            name.width - NAME_MARGIN * 2.0,
+            name.height,
+        );
+        painter.text.draw(&mut canvas, &item.name, name, name_style);
+        let place = picture.inset(TILE_PADDING);
         match &item.picture {
             ItemPicture::Icon(icon) => painter.icon(&mut canvas, &[icon, "application-x-executable"], place),
             ItemPicture::Symbol(symbol) => {

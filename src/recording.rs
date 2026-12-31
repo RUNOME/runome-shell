@@ -15,7 +15,7 @@ use rustix::process::{Pid, Signal, kill_process};
 use tracing::{debug, warn};
 
 use crate::{
-    notifications::{Action, DEFAULT_ACTION, Notification, Urgency},
+    notifications::{Notification, RECORDING_ID, Urgency, file_actions},
     permission::Wake,
     sharing::stream::{self, RunningStream},
 };
@@ -24,8 +24,6 @@ const PROGRAM: &str = "gst-launch-1.0";
 /// Encodes while the pictures come in, with small text still readable.
 const VIDEO_ENCODER: &str = "vp8enc deadline=1 cpu-used=16 min-quantizer=4 max-quantizer=17 static-threshold=1000 \
     threads=4 keyframe-max-dist=150 buffer-size=20000 end-usage=cq target-bitrate=20000000";
-/// A number no program gets, next to the one for pictures.
-pub const NOTIFICATION_ID: u32 = u32::MAX - 1;
 /// How often a video that is being finished is looked at.
 const FINISH_CHECK: Duration = Duration::from_millis(100);
 /// How long the last pictures may take to be written.
@@ -289,21 +287,15 @@ pub fn length_text(length: Duration) -> String {
 /// Returns the message that tells the user where the video is.
 pub fn notification(result: &io::Result<PathBuf>) -> Notification {
     let (title, body, actions) = match result {
-        Ok(_) => {
-            let show = Action {
-                key: DEFAULT_ACTION.to_owned(),
-                label: String::new(),
-            };
-            (
-                "Screencast Recorded",
-                "Click here to view the video".to_owned(),
-                vec![show],
-            )
-        }
+        Ok(_) => (
+            "Screencast Recorded",
+            "Click here to view the video".to_owned(),
+            file_actions(),
+        ),
         Err(error) => ("The Screencast Was Not Recorded", error.to_string(), Vec::new()),
     };
     Notification {
-        id: NOTIFICATION_ID,
+        id: RECORDING_ID,
         app_name: "Screen Capture".to_owned(),
         app_id: None,
         icon: "camera-video".to_owned(),

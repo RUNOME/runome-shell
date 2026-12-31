@@ -17,7 +17,7 @@ use rmutter::{
 };
 use rtk::{Point, Rect};
 
-pub use self::saver::{ColorParts, NOTIFICATION_ID, Saved, notification};
+pub use self::saver::{ColorParts, Saved, notification};
 use self::{
     chooser::{Choice, Chooser, Pressed, Remembered},
     saver::{Saver, color_at},
