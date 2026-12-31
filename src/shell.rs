@@ -22,7 +22,7 @@ use rtk::{
     IconLoader, Point, Rect, Size,
     apps::{App, AppSystem, EntryFiles},
     file_apps::FileApps,
-    icons::data_folders,
+    folders::data_folders,
     reader::Reader,
 };
 use runome_settings_daemon::{
