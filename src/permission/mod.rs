@@ -3,6 +3,7 @@
 mod agent;
 mod dialog;
 mod helper;
+mod login_rules;
 
 use std::{
     collections::VecDeque,
@@ -175,6 +176,7 @@ echo FAILURE"#;
         let places = HelperPlaces {
             socket: "/nonexistent/socket".into(),
             programs: vec![program.to_path_buf()],
+            rules: Vec::new(),
         };
         let (events, received) = channel();
         let (waker, wakes) = channel();
@@ -246,6 +248,35 @@ echo FAILURE"#;
         desk.type_word("open");
         desk.wait(|content| content.is_none());
         assert_eq!(decision.try_recv(), Ok(Some(true)));
+    }
+
+    #[test]
+    fn a_cancelled_question_never_counts_as_a_wrong_password() {
+        let mut desk = desk("patient", ASKING);
+        let rules = TestProgram::new("patient-rules", "");
+        let folder = rules.with_extension("folder");
+        std::fs::create_dir_all(&folder).expect("the folder can be made");
+        std::fs::write(folder.join("polkit-1"), "auth required pam_unix.so").expect("the file can be written");
+        desk.permissions.places.rules = vec![folder.clone()];
+        let mut decision = desk.ask("first");
+        desk.wait(|content| content.is_some_and(|content| content.is_asking("Password")));
+        let has_helper = |desk: &Desk| {
+            desk.permissions
+                .dialog
+                .as_ref()
+                .is_some_and(PermissionDialog::has_helper)
+        };
+        assert!(!has_helper(&desk), "the helper would count that it got no answer");
+        desk.type_word("shut");
+        assert!(has_helper(&desk));
+        desk.wait(|content| {
+            content.is_some_and(|content| content.is_asking("Password") && content.note() == "Wrong word")
+        });
+        assert!(!has_helper(&desk));
+        desk.type_word("open");
+        desk.wait(|content| content.is_none());
+        assert_eq!(decision.try_recv(), Ok(Some(true)));
+        std::fs::remove_dir_all(folder).expect("the folder is ours");
     }
 
     #[test]

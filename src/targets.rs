@@ -1,6 +1,5 @@
 //! Parts of the desktop that react to the pointer.
 
-use rdm::messages::PowerAction;
 use rmutter::WindowId;
 use rtk::{Point, Rect};
 
@@ -22,6 +21,7 @@ pub enum SettingsPage {
     Network,
     Sound,
     Power,
+    DateTime,
 }
 
 /// A list that opens inside of the system menu.
@@ -49,6 +49,7 @@ impl SettingsPage {
             SettingsPage::Network => "network",
             SettingsPage::Sound => "sound",
             SettingsPage::Power => "power",
+            SettingsPage::DateTime => "date-time",
         }
     }
 }
@@ -65,6 +66,13 @@ pub enum Target {
     NextMonth,
     /// The date of today, which leads back to its month.
     Today,
+    /// A day of the calendar, counted from the first one in view.
+    CalendarDay(i64),
+    AddEvent,
+    /// The button that removes an event, counted from the top.
+    RemoveEvent(usize),
+    WorldClocks,
+    Weather,
     DarkStyle,
     RotationLock,
     Tiling,
@@ -148,7 +156,14 @@ pub enum Target {
     /// The button that shows or hides the list of desktops.
     GreeterDesktops,
     GreeterDesktop(usize),
-    GreeterPower(PowerAction),
+    /// The button on the login screen that makes it easier to use.
+    GreeterAssistance,
+    LargeText,
+    /// The button that shows the secret that is typed.
+    RevealAnswer,
+    SubmitAnswer,
+    /// The button on the lock screen that lets somebody else log in.
+    SwitchUser,
 }
 
 impl Target {
@@ -193,6 +208,11 @@ impl Target {
                 | Target::PreviousMonth
                 | Target::NextMonth
                 | Target::Today
+                | Target::CalendarDay(_)
+                | Target::AddEvent
+                | Target::RemoveEvent(_)
+                | Target::WorldClocks
+                | Target::Weather
                 | Target::DarkStyle
                 | Target::RotationLock
                 | Target::Tiling
@@ -221,6 +241,7 @@ impl Target {
                 | Target::NotificationAction { .. }
                 | Target::ClearNotifications
                 | Target::DoNotDisturb
+                | Target::LargeText
         )
     }
 }

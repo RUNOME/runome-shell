@@ -1,11 +1,14 @@
 //! The lists that open inside of the system menu.
 
+use std::sync::mpsc::channel;
+
 use runome_settings_daemon::client::{
-    bluetooth::BluetoothDevice,
+    bluetooth::{BluetoothDevice, BluetoothRequest},
+    pairing::PairingDesk,
     power_mode::PowerMode,
-    sound::SoundDevice,
-    tunnels::Tunnel,
-    wifi::{Network, WifiState},
+    sound::{Direction, SoundDevice},
+    tunnels::{Tunnel, TunnelRequest},
+    wifi::{Network, WifiRequest, WifiState},
 };
 
 use crate::{
@@ -27,6 +30,7 @@ pub enum RowAction {
     Tunnel(Tunnel),
     PowerMode(PowerMode),
     Suspend,
+    SwitchUser,
     Leave(Ending),
     Settings(SettingsPage),
 }
@@ -65,22 +69,68 @@ pub struct List {
     pub rows: Vec<Row>,
 }
 
-fn leave_rows(has_session: bool) -> Vec<Row> {
+/// Which ways to leave are offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ways {
+    /// Nobody can turn the computer off from here.
+    LogOut,
+    All,
+    /// Other people use this computer too.
+    Shared,
+    /// Nobody is logged in.
+    Computer,
+}
+
+fn leave_rows(ways: Ways) -> Vec<Row> {
     // The dots say that a question follows.
     let leave = |ending: Ending| Row::new(format!("{}…", ending.name()), RowAction::Leave(ending));
     let log_out = leave(Ending::LogOut);
-    if !has_session {
+    if ways == Ways::LogOut {
         return vec![log_out];
     }
-    vec![
+    let mut rows = vec![
         Row::new("Suspend", RowAction::Suspend),
         leave(Ending::Restart),
         leave(Ending::PowerOff),
-        Row {
+    ];
+    if ways != Ways::Computer {
+        rows.push(Row {
             is_apart: true,
             ..log_out
-        },
-    ]
+        });
+    }
+    if ways == Ways::Shared {
+        rows.push(Row::new("Switch User…", RowAction::SwitchUser));
+    }
+    rows
+}
+
+/// Changes what belongs to the computer itself, where other rows do nothing.
+pub fn use_device(action: RowAction, devices: &mut Devices) {
+    match action {
+        RowAction::StopHotspot => {
+            if let Some(wifi) = &mut devices.wifi {
+                wifi.request(WifiRequest::StopHotspot);
+            }
+        }
+        RowAction::Speaker(speaker) => devices.sound.use_device(Direction::Output, &speaker),
+        RowAction::Device(device) => devices.bluetooth.request(if device.is_connected {
+            BluetoothRequest::Disconnect(device)
+        } else {
+            // Devices in the list are paired already and ask nothing.
+            BluetoothRequest::Connect(device, PairingDesk::new(channel().0, || {}))
+        }),
+        RowAction::Tunnel(tunnel) => {
+            let is_on = tunnel.is_on();
+            devices.tunnels.request(TunnelRequest::Switch(tunnel, !is_on));
+        }
+        RowAction::PowerMode(mode) => devices.power_mode.request(mode),
+        RowAction::Network(_)
+        | RowAction::Suspend
+        | RowAction::SwitchUser
+        | RowAction::Leave(_)
+        | RowAction::Settings(_) => {}
+    }
 }
 
 /// Lists the networks to join, or the way to end the network that this computer makes itself.
@@ -144,7 +194,7 @@ fn settings_row(name: &str, page: SettingsPage) -> Row {
 }
 
 /// Returns what a list shows now, or nothing when its device is gone.
-pub fn list(kind: SubMenu, devices: Option<&Devices>, has_session: bool, has_settings: bool) -> Option<List> {
+pub fn list(kind: SubMenu, devices: Option<&Devices>, ways: Ways, has_settings: bool) -> Option<List> {
     let list = |title, symbol, is_on, rows| List {
         kind,
         title,
@@ -154,7 +204,7 @@ pub fn list(kind: SubMenu, devices: Option<&Devices>, has_session: bool, has_set
         rows,
     };
     if kind == SubMenu::Leave {
-        let rows = leave_rows(has_session);
+        let rows = leave_rows(ways);
         return Some(list("Power Off", "system-shutdown-symbolic", false, rows));
     }
     let devices = devices?;
@@ -224,12 +274,14 @@ mod tests {
 
     #[test]
     fn a_desktop_without_a_session_can_only_log_out() {
-        let names = |has_session| {
-            let list = list(SubMenu::Leave, None, has_session, true).expect("there is always a way out");
+        let names = |ways| {
+            let list = list(SubMenu::Leave, None, ways, true).expect("there is always a way out");
             list.rows.into_iter().map(|row| row.name).collect::<Vec<_>>()
         };
-        assert_eq!(names(false), ["Log Out…"]);
-        assert_eq!(names(true), ["Suspend", "Restart…", "Power Off…", "Log Out…"]);
+        assert_eq!(names(Ways::LogOut), ["Log Out…"]);
+        assert_eq!(names(Ways::All), ["Suspend", "Restart…", "Power Off…", "Log Out…"]);
+        assert_eq!(names(Ways::Shared).last().map(String::as_str), Some("Switch User…"));
+        assert_eq!(names(Ways::Computer), ["Suspend", "Restart…", "Power Off…"]);
     }
 
     #[test]
@@ -245,6 +297,6 @@ mod tests {
 
     #[test]
     fn lists_of_missing_devices_do_not_open() {
-        assert_eq!(list(SubMenu::Bluetooth, None, true, true), None);
+        assert_eq!(list(SubMenu::Bluetooth, None, Ways::All, true), None);
     }
 }

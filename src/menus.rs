@@ -5,6 +5,7 @@ use rmutter::Texture;
 use rtk::{Align, Canvas, Point, Rect, Size, TextStyle, Weight};
 
 use crate::{
+    calendar_cards::CardsContent,
     painter::{Cached, Look, Painter, TEXT_SIZE},
     panel::menu_rect,
     scene::Scene,
@@ -14,6 +15,8 @@ use crate::{
 const RADIUS: f32 = 30.0;
 const DAYS_PER_WEEK: i64 = 7;
 const WEEKS_SHOWN: i64 = 6;
+/// How many days the calendar shows at once, some of them of the months around.
+pub const DAYS_SHOWN: i64 = DAYS_PER_WEEK * WEEKS_SHOWN;
 const DAY_SIZE: f32 = 40.0;
 /// Height of the row with the letters of the days.
 const DAY_NAMES_HEIGHT: f32 = 34.0;
@@ -39,19 +42,33 @@ impl Menu {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CalendarContent {
     pub look: Look,
     pub today: Date,
     /// Any day of the month in view.
     pub month: Date,
+    /// The day whose events are shown.
+    pub selected: Date,
+    /// Whether something happens on each day in view.
+    pub busy_days: Vec<bool>,
+    pub cards: CardsContent,
+    /// The room below the panel.
+    pub room_height: f32,
     pub hovered: Option<Target>,
     pub has_messages: bool,
 }
 
+impl CalendarContent {
+    fn layout(&self) -> CalendarLayout {
+        let room = self.room_height - calendar_layout(0.0).size.height;
+        calendar_layout(self.cards.height(room))
+    }
+}
+
 /// Returns where the messages go inside of the open calendar menu.
-pub fn message_area(button: Rect, screen_width: f32) -> Rect {
-    let places = calendar_layout();
+pub fn message_area(content: &CalendarContent, button: Rect, screen_width: f32) -> Rect {
+    let places = content.layout();
     let menu = menu_rect(button, places.size, screen_width);
     places.list.translated(menu.x, menu.y)
 }
@@ -62,7 +79,7 @@ pub struct Menus {
 }
 
 /// Returns the Sunday on or before the first day of a month.
-fn first_shown_day(month: Date) -> Date {
+pub fn first_shown_day(month: Date) -> Date {
     let first = month.first_of_month();
     first.saturating_sub(i64::from(first.weekday().to_sunday_zero_offset()).days())
 }
@@ -75,13 +92,15 @@ struct CalendarLayout {
     next: Rect,
     title: Rect,
     days: Rect,
+    /// The cards with events, clocks and the weather.
+    cards: Rect,
     /// The area for messages.
     list: Rect,
     line: Rect,
     clear: Rect,
 }
 
-fn calendar_layout() -> CalendarLayout {
+fn calendar_layout(cards_height: f32) -> CalendarLayout {
     const LIST_MARGIN: f32 = 11.0;
     const LIST_TOP: f32 = 12.0;
     const LIST_WIDTH: f32 = 413.0;
@@ -94,14 +113,16 @@ fn calendar_layout() -> CalendarLayout {
     const TITLE_Y: f32 = 109.0;
     const BUTTON_SIZE: f32 = 32.0;
     const DAYS_TOP: f32 = 124.0;
-    const BOTTOM: f32 = 15.0;
+    const CARDS_GAP: f32 = 8.0;
+    const BOTTOM: f32 = 8.0;
     const CLEAR_X: f32 = 23.0;
     const CLEAR_SIZE: Size = Size::new(87.0, 28.0);
     const CLEAR_BOTTOM: f32 = 20.0;
     let width = DAY_SIZE * DAYS_PER_WEEK as f32;
     let days_height = DAY_NAMES_HEIGHT + DAY_SIZE * WEEKS_SHOWN as f32;
     let days = Rect::new(LEFT, DAYS_TOP, width, days_height);
-    let size = Size::new(LEFT + width + RIGHT_MARGIN, days.bottom() + BOTTOM);
+    let cards = Rect::new(LEFT, days.bottom() + CARDS_GAP, width, cards_height);
+    let size = Size::new(LEFT + width + RIGHT_MARGIN, cards.bottom() + BOTTOM);
     let button = |x: f32| Rect::centered_at(Point::new(x, TITLE_Y), Size::new(BUTTON_SIZE, BUTTON_SIZE));
     let clear_y = size.height - CLEAR_BOTTOM - CLEAR_SIZE.height;
     CalendarLayout {
@@ -110,6 +131,7 @@ fn calendar_layout() -> CalendarLayout {
         next: button(LEFT + width - DAY_SIZE / 2.0),
         title: Rect::new(LEFT, TITLE_Y - BUTTON_SIZE / 2.0, width, BUTTON_SIZE),
         days,
+        cards,
         list: Rect::new(LIST_MARGIN, LIST_TOP, LIST_WIDTH, clear_y - LIST_TOP * 2.0),
         line: Rect::new(LINE_X, LINE_MARGIN, 1.0, size.height - LINE_MARGIN * 2.0),
         clear: Rect::new(CLEAR_X, clear_y, CLEAR_SIZE.width, CLEAR_SIZE.height),
@@ -147,6 +169,7 @@ fn draw_calendar(content: &CalendarContent, places: &CalendarLayout, painter: &m
         .align(Align::Center);
     painter.text.draw(&mut canvas, &title, places.title, title_style);
     draw_days(&mut canvas, content, places.days, painter);
+    content.cards.draw(&mut canvas, places.cards, content.hovered, painter);
     Texture::new(&canvas)
 }
 
@@ -178,33 +201,44 @@ fn draw_heading(canvas: &mut Canvas, content: &CalendarContent, place: Rect, pai
     painter.text.draw(canvas, &date, line(DATE_CENTER), date_style);
 }
 
+/// Returns the place of a day, counted from the first one in view.
+fn day_place(days: Rect, offset: i64) -> Rect {
+    let (column, row) = (offset % DAYS_PER_WEEK, offset / DAYS_PER_WEEK);
+    let y = days.y + DAY_NAMES_HEIGHT + row as f32 * DAY_SIZE;
+    Rect::new(days.x + column as f32 * DAY_SIZE, y, DAY_SIZE, DAY_SIZE)
+}
+
 fn draw_days(canvas: &mut Canvas, content: &CalendarContent, place: Rect, painter: &mut Painter) {
     const DAY_TEXT_SIZE: f32 = 12.6;
     const NAME_TEXT_SIZE: f32 = 12.0;
-    const TODAY_RADIUS: f32 = 18.0;
+    const DAY_RADIUS: f32 = 18.0;
+    const DOT_RADIUS: f32 = 2.0;
+    const DOT_OFFSET: f32 = 11.0;
     const LAST_COLUMN: i64 = DAYS_PER_WEEK - 1;
     let palette = painter.palette();
     let dim = palette.popover.mix(palette.text, DIM_SHARE);
-    let cell = |column: i64, y: f32, height: f32| {
-        let x = place.x + column as f32 * DAY_SIZE;
-        Rect::new(x, place.y + y, DAY_SIZE, height)
-    };
     let name_style = TextStyle::new(NAME_TEXT_SIZE, dim)
         .weight(Weight::Bold)
         .align(Align::Center);
     for (column, name) in (0..).zip(WEEKDAYS) {
-        let place = cell(column, 0.0, DAY_NAMES_HEIGHT);
+        let place = Rect::new(place.x + column as f32 * DAY_SIZE, place.y, DAY_SIZE, DAY_NAMES_HEIGHT);
         painter.text.draw(canvas, name, place, name_style);
     }
     let first = first_shown_day(content.month);
-    for offset in 0..DAYS_PER_WEEK * WEEKS_SHOWN {
+    for offset in 0..DAYS_SHOWN {
         let day = first.saturating_add(offset.days());
         let column = offset % DAYS_PER_WEEK;
-        let row_y = DAY_NAMES_HEIGHT + (offset / DAYS_PER_WEEK) as f32 * DAY_SIZE;
-        let place = cell(column, row_y, DAY_SIZE);
+        let place = day_place(place, offset);
+        if day == content.selected || content.hovered == Some(Target::CalendarDay(offset)) {
+            canvas.fill_circle(
+                place.center(),
+                DAY_RADIUS,
+                palette.popover.mix(palette.text, HOVERED_SHARE),
+            );
+        }
         let is_weekend = column == 0 || column == LAST_COLUMN;
         let (color, weight) = if day == content.today {
-            canvas.fill_circle(place.center(), TODAY_RADIUS, palette.accent);
+            canvas.fill_circle(place.center(), DAY_RADIUS, palette.accent);
             (palette.accent_text, Weight::Bold)
         } else if day.month() != content.month.month() {
             (dim, Weight::Regular)
@@ -214,7 +248,13 @@ fn draw_days(canvas: &mut Canvas, content: &CalendarContent, place: Rect, painte
             (palette.text, Weight::Bold)
         };
         let style = TextStyle::new(DAY_TEXT_SIZE, color).weight(weight).align(Align::Center);
-        painter.text.draw(canvas, &day.strftime("%d").to_string(), place, style);
+        painter
+            .text
+            .draw(canvas, &day.strftime("%-d").to_string(), place, style);
+        if usize::try_from(offset).is_ok_and(|offset| content.busy_days.get(offset) == Some(&true)) {
+            let center = Point::new(place.center().x, place.center().y + DOT_OFFSET);
+            canvas.fill_circle(center, DOT_RADIUS, color);
+        }
     }
 }
 
@@ -267,14 +307,21 @@ impl Menus {
         painter: &mut Painter,
         scene: &mut Scene,
     ) {
-        let places = calendar_layout();
+        let places = content.layout();
         let rect = menu_rect(button, places.size, screen_width);
-        let texture = self
-            .calendar
-            .get(content, |content| draw_calendar(content, &places, painter));
         if content.has_messages {
             scene.target(places.clear.translated(rect.x, rect.y), Target::ClearNotifications);
         }
+        for (place, target) in content.cards.targets(places.cards) {
+            scene.target(place.translated(rect.x, rect.y), target);
+        }
+        for offset in 0..DAYS_SHOWN {
+            let place = day_place(places.days, offset);
+            scene.target(place.translated(rect.x, rect.y), Target::CalendarDay(offset));
+        }
+        let texture = self
+            .calendar
+            .get(content, |content| draw_calendar(content, &places, painter));
         scene.picture(&texture, rect, 1.0);
         scene.target(places.previous.translated(rect.x, rect.y), Target::PreviousMonth);
         scene.target(places.next.translated(rect.x, rect.y), Target::NextMonth);
@@ -298,7 +345,7 @@ mod tests {
     fn six_weeks_cover_every_month() {
         for month in 1..=12 {
             let day = date(2027, month, 1);
-            let last_shown = first_shown_day(day).saturating_add((DAYS_PER_WEEK * WEEKS_SHOWN - 1).days());
+            let last_shown = first_shown_day(day).saturating_add((DAYS_SHOWN - 1).days());
             assert!(last_shown >= day.last_of_month());
         }
     }

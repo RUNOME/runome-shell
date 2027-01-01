@@ -1,10 +1,13 @@
 //! What happens on the login screen, without drawing it.
 
-use rdm::messages::{Account, Desktop, FromGreeter, ToGreeter};
+use rdm::messages::{Account, Desktop, FromGreeter, TimedLogin, ToGreeter};
 use rmutter::{KeyPress, Keysym};
 use zeroize::Zeroizing;
 
 use crate::{prompt::Entered, typing};
+
+/// After more wrong answers than this the login starts over.
+const MAX_FAILURES: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stage {
@@ -35,7 +38,13 @@ pub struct Conversation {
     /// The account that logs in.
     account: String,
     typed: Zeroizing<String>,
+    /// Whether a secret can be read on the screen.
+    is_revealed: bool,
     has_answered: bool,
+    /// How many answers in a row were wrong.
+    failures: u32,
+    /// Who is logged in when nobody does anything.
+    pub timed_login: Option<TimedLogin>,
 }
 
 impl Conversation {
@@ -51,18 +60,42 @@ impl Conversation {
             message: String::new(),
             account: String::new(),
             typed: typing::empty_text(),
+            is_revealed: false,
             has_answered: false,
+            failures: 0,
+            timed_login: None,
         }
     }
 
     /// Returns the name over the field.
     pub fn title(&self) -> String {
-        let known = self.accounts.iter().find(|account| account.name == self.account);
-        match (&self.stage, known) {
-            (Stage::Naming, _) => "Log In".to_owned(),
+        match (&self.stage, self.known_account()) {
+            (Stage::Naming, _) => String::new(),
             (_, Some(account)) => account.full_name.clone(),
             (_, None) => self.account.clone(),
         }
+    }
+
+    /// Returns the account that logs in, if it is in the list.
+    pub fn known_account(&self) -> Option<&Account> {
+        let is_naming = self.stage == Stage::Naming;
+        let mut accounts = self.accounts.iter().filter(|_| !is_naming);
+        accounts.find(|account| account.name == self.account)
+    }
+
+    /// Returns whether the user can choose what starts, which a desktop that runs already has settled.
+    pub fn can_choose_desktop(&self) -> bool {
+        let is_running = self.known_account().is_some_and(|account| account.is_logged_in);
+        matches!(self.stage, Stage::Asking { .. }) && self.desktops.len() > 1 && !is_running
+    }
+
+    /// Returns whether the answer is a secret.
+    pub fn is_secret(&self) -> bool {
+        matches!(self.stage, Stage::Asking { is_secret: true, .. })
+    }
+
+    pub fn toggle_reveal(&mut self) {
+        self.is_revealed = !self.is_revealed;
     }
 
     /// Returns whether the user can type an answer.
@@ -74,8 +107,10 @@ impl Conversation {
     pub fn field(&self) -> (String, Entered) {
         let text = || Entered::Text(self.typed.to_string());
         match &self.stage {
-            Stage::Naming => ("Account Name".to_owned(), text()),
-            Stage::Asking { text, is_secret: true } => (text.clone(), Entered::Dots(self.typed.chars().count())),
+            Stage::Naming => ("Username".to_owned(), text()),
+            Stage::Asking { text, is_secret: true } if !self.is_revealed => {
+                (text.clone(), Entered::Dots(self.typed.chars().count()))
+            }
             Stage::Asking { text: hint, .. } => (hint.clone(), text()),
             Stage::Waiting | Stage::Choosing | Stage::Done => ("Checking…".to_owned(), Entered::Dots(0)),
         }
@@ -89,7 +124,9 @@ impl Conversation {
                 desktops,
                 last_account,
                 last_desktops,
+                timed_login,
             } => {
+                self.timed_login = timed_login;
                 let place = accounts
                     .iter()
                     .position(|account| Some(&account.name) == last_account.as_ref());
@@ -105,7 +142,8 @@ impl Conversation {
             ToGreeter::Tell(text) => self.message = text,
             ToGreeter::Refused(text) => {
                 self.message = text;
-                if std::mem::take(&mut self.has_answered) {
+                self.failures += 1;
+                if std::mem::take(&mut self.has_answered) && self.failures < MAX_FAILURES {
                     // The next question comes at once, so only the password has to be typed again.
                     return Some(self.begin());
                 }
@@ -117,6 +155,9 @@ impl Conversation {
     }
 
     fn go_back(&mut self) {
+        self.has_answered = false;
+        self.is_revealed = false;
+        self.failures = 0;
         self.typed = typing::empty_text();
         self.stage = if self.accounts.is_empty() {
             Stage::Naming
@@ -170,7 +211,6 @@ impl Conversation {
     /// Stops the login and shows the accounts.
     pub fn cancel(&mut self) -> Option<FromGreeter> {
         let was_under_way = matches!(self.stage, Stage::Asking { .. } | Stage::Waiting);
-        self.has_answered = false;
         // The next login may be for somebody else.
         self.is_desktop_chosen = false;
         self.message.clear();
@@ -179,7 +219,7 @@ impl Conversation {
     }
 
     /// Takes what was typed.
-    fn submit(&mut self) -> Option<FromGreeter> {
+    pub fn submit(&mut self) -> Option<FromGreeter> {
         match self.stage {
             Stage::Naming if !self.typed.trim().is_empty() => {
                 self.account = self.typed.trim().to_owned();
@@ -189,6 +229,7 @@ impl Conversation {
             Stage::Asking { .. } => {
                 self.message.clear();
                 self.has_answered = true;
+                self.is_revealed = false;
                 self.stage = Stage::Waiting;
                 Some(FromGreeter::Answer(typing::take(&mut self.typed)))
             }
@@ -200,7 +241,7 @@ impl Conversation {
         match (&self.stage, press.key) {
             (Stage::Done, _) => None,
             (_, Keysym::Escape) => self.cancel(),
-            (Stage::Choosing, Keysym::Up) => {
+            (Stage::Choosing, Keysym::Up | Keysym::ISO_Left_Tab) => {
                 self.selected = self.selected.saturating_sub(1);
                 self.follow_account();
                 None
@@ -246,6 +287,8 @@ mod tests {
                 .map(|name| Account {
                     name: name.to_owned(),
                     full_name: name.to_uppercase(),
+                    picture: None,
+                    is_logged_in: name == "zoe",
                 })
                 .into(),
             desktops: ["runome", "sway"]
@@ -256,6 +299,7 @@ mod tests {
                 .into(),
             last_account: Some("zoe".to_owned()),
             last_desktops: vec![("zoe".to_owned(), "sway".to_owned())],
+            timed_login: None,
         };
         assert_eq!(conversation.told(choices), None);
         conversation
@@ -309,6 +353,36 @@ mod tests {
         // Without an answer in between, a broken login rule must not start over forever.
         assert_eq!(conversation.told(ToGreeter::Refused("No".to_owned())), None);
         assert_eq!(conversation.stage, Stage::Choosing);
+    }
+
+    #[test]
+    fn too_many_wrong_passwords_lead_back_to_the_accounts() {
+        let mut conversation = started();
+        conversation.choose(0);
+        for attempt in 1..=MAX_FAILURES {
+            conversation.told(password_question());
+            type_text(&mut conversation, "wrong");
+            conversation.toggle_reveal();
+            assert_eq!(conversation.field().1, Entered::Text("wrong".to_owned()));
+            conversation.key(press(Keysym::Return));
+            let next = conversation.told(ToGreeter::Refused("No".to_owned()));
+            assert_eq!(next.is_some(), attempt < MAX_FAILURES);
+            assert!(!conversation.is_revealed);
+        }
+        assert_eq!(conversation.stage, Stage::Choosing);
+        assert_eq!(conversation.message, "No", "the reason stays readable");
+    }
+
+    #[test]
+    fn a_desktop_that_runs_cannot_be_replaced() {
+        let mut conversation = started();
+        for (place, can_choose) in [(0, true), (1, false)] {
+            conversation.choose(place);
+            assert!(!conversation.can_choose_desktop(), "the login manager still works");
+            conversation.told(password_question());
+            assert_eq!(conversation.can_choose_desktop(), can_choose);
+            conversation.cancel();
+        }
     }
 
     #[test]

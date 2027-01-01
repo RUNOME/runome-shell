@@ -1,19 +1,17 @@
 //! Asks before the user leaves, because programs lose what is not saved.
 
 use rmutter::Texture;
-use rtk::{Align, Rect, Size, TextStyle};
+use rtk::Size;
 
 use crate::{
-    dialog_parts::{self, Buttons, PADDING, Spoken, TITLE_HEIGHT, draw_frame, hovered_button},
-    painter::{Cached, Look, Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
+    dialog_parts::{self, Buttons, Spoken, draw_message, hovered_button},
+    painter::{Cached, Look, Painter},
     scene::Scene,
     session::{Ending, Refusal},
     targets::Target,
 };
 
 const SIZE: Size = Size::new(440.0, 196.0);
-const LINE_HEIGHT: f32 = 24.0;
-const LINE_SPACING: f32 = 6.0;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Stage {
@@ -23,10 +21,21 @@ enum Stage {
     Refused(Refusal),
 }
 
+/// Who loses something when the computer turns off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Affected {
+    /// The user of this desktop.
+    User,
+    /// Somebody else who is logged in.
+    Others,
+    Nobody,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct EndDialog {
     ending: Ending,
     stage: Stage,
+    affected: Affected,
 }
 
 /// What a dialog looks like, to know when to draw it again.
@@ -47,6 +56,20 @@ impl EndDialog {
         Self {
             ending,
             stage: Stage::Asking,
+            affected: Affected::User,
+        }
+    }
+
+    /// Asks on the login screen, where desktops of others may still run.
+    pub fn at_login(ending: Ending, has_sessions: bool) -> Self {
+        let affected = if has_sessions {
+            Affected::Others
+        } else {
+            Affected::Nobody
+        };
+        Self {
+            affected,
+            ..Self::new(ending)
         }
     }
 
@@ -68,16 +91,23 @@ impl EndDialog {
     /// Returns two lines that explain what happens.
     fn message(&self) -> (String, String) {
         match &self.stage {
-            Stage::Asking | Stage::Waiting => (
-                "All programs will be closed.".to_owned(),
-                "Save your work before you continue.".to_owned(),
-            ),
+            Stage::Asking | Stage::Waiting => self.warning(),
             Stage::Refused(Refusal::Busy(reason)) => match reason.split_once(": ") {
                 Some((program, why)) => (program.to_owned(), why.to_owned()),
                 None => (reason.clone(), String::new()),
             },
             Stage::Refused(Refusal::Failed(reason)) => ("That did not work.".to_owned(), reason.clone()),
         }
+    }
+
+    fn warning(&self) -> (String, String) {
+        let (first, second) = match (self.affected, self.ending) {
+            (Affected::User, _) => ("All programs will be closed.", "Save your work before you continue."),
+            (Affected::Others, _) => ("Somebody else is still logged in.", "Their programs will be closed."),
+            (Affected::Nobody, Ending::Restart) => ("The computer will restart.", ""),
+            (Affected::Nobody, _) => ("The computer will turn off.", ""),
+        };
+        (first.to_owned(), second.to_owned())
     }
 
     /// Returns what the question says.
@@ -96,28 +126,12 @@ impl EndDialog {
 }
 
 fn draw(content: &Content, painter: &mut Painter) -> Texture {
-    let palette = painter.palette();
     let dialog = &content.dialog;
-    let mut canvas = draw_frame(
-        SIZE,
-        dialog.ending.name(),
-        Buttons::confirm(&dialog.confirm_name()),
-        content.hovered,
-        painter,
-    );
     let (first, second) = dialog.message();
-    let first_line = Rect::new(
-        PADDING,
-        PADDING + TITLE_HEIGHT + LINE_SPACING,
-        SIZE.width - PADDING * 2.0,
-        LINE_HEIGHT,
-    );
-    let normal = TextStyle::new(TEXT_SIZE, palette.text).align(Align::Center);
-    painter.text.draw(&mut canvas, &first, first_line, normal);
-    let small = TextStyle::new(SMALL_TEXT_SIZE, palette.dim_text).align(Align::Center);
-    let second_line = first_line.translated(0.0, LINE_HEIGHT);
-    painter.text.draw(&mut canvas, &second, second_line, small);
-    Texture::new(&canvas)
+    let confirm = dialog.confirm_name();
+    let buttons = Buttons::confirm(&confirm);
+    let title = dialog.ending.name();
+    draw_message(SIZE, title, (&first, &second), buttons, content.hovered, painter)
 }
 
 impl EndDialogPicture {

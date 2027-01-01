@@ -51,14 +51,14 @@ pub struct SystemLayout {
 impl SystemLayout {
     /// Lists the round buttons at the top that are shown, with their symbols.
     pub fn buttons(&self, content: &SystemContent) -> Vec<(Rect, &'static str, Target)> {
-        let mut buttons = vec![
-            (
-                self.screenshot,
-                "applets-screenshooter-symbolic",
-                Target::ScreenshotButton,
-            ),
-            (self.power, "system-shutdown-symbolic", Target::SubMenu(SubMenu::Leave)),
-        ];
+        if !content.has_buttons {
+            return Vec::new();
+        }
+        let mut buttons = vec![(self.power, "system-shutdown-symbolic", Target::SubMenu(SubMenu::Leave))];
+        if content.can_capture {
+            let symbol = "applets-screenshooter-symbolic";
+            buttons.push((self.screenshot, symbol, Target::ScreenshotButton));
+        }
         if content.has_settings {
             buttons.push((self.settings, "emblem-system-symbolic", Target::SettingsButton));
         }
@@ -135,7 +135,11 @@ pub fn system_layout(content: &SystemContent, painter: &mut Painter) -> SystemLa
         Some(_) => (round(last.x - step), Rect::default()),
         None => (round(PADDING), round(PADDING + step)),
     };
-    let mut y = below(power.bottom(), &[SubMenu::Leave]);
+    let mut y = if content.has_buttons {
+        below(power.bottom(), &[SubMenu::Leave])
+    } else {
+        PADDING
+    };
     let mut sliders = Vec::new();
     for slider in &content.sliders {
         let button = Rect::new(PADDING, y, SLIDER_HEIGHT, SLIDER_HEIGHT);

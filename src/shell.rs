@@ -6,7 +6,7 @@ mod spoken;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc::channel},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -28,23 +28,20 @@ use rtk::{
 use runome_settings_daemon::{
     AppFolder, Settings,
     client::{
-        ServiceLink, SettingsLink,
+        SettingsLink,
         awake::AwakeState,
-        bluetooth::BluetoothRequest,
-        pairing::PairingDesk,
         search::{SearchProvider, chosen_providers, installed_providers},
-        sound::Direction,
-        tunnels::{Tunnel, TunnelRequest},
-        wifi::{Network, WifiRequest},
-        wired::WiredRequest,
+        wifi::Network,
     },
     screens::{ScreenSettings, Side, Turn},
     settings::{MAX_POINTER_SPEED, layout_parts},
 };
 use tracing::{debug, error, warn};
+use zeroize::Zeroizing;
 
-use self::shortcuts::{ShortcutState, layout_letters, way_of};
+use self::shortcuts::{DOUBLE_PRESS_TIME, ShortcutState, layout_letters, way_of};
 use crate::{
+    agenda::Agenda,
     app_grid::{self, DraggedApp, GridItem},
     background::{Background, Chosen},
     bindings::bindings,
@@ -53,15 +50,17 @@ use crate::{
     devices::{Devices, players::PlayerCommand},
     dialog_parts::SHADE_OPACITY,
     end_dialog::{EndDialog, EndDialogPicture},
+    entry_dialog::{Answer, EntryDialog, EventDialog},
     fading::Fading,
     favorites,
     focus::{self, Way},
     key_monitor::KeyMonitor,
     layout::{PANEL_HEIGHT, stage, to_rect},
     level_popup::{LevelContent, LevelPopup, PopupDetail},
-    lock_screen::{LockScreen, Surroundings},
+    lock_screen::{LockScreen, LockedUser, Surroundings},
     login::{LoginEvent, LoginWatch},
-    menus::{CalendarContent, Menu, Menus, message_area},
+    menus::{CalendarContent, Menu, Menus, first_shown_day, message_area},
+    night::Night,
     notifications::{
         self, Cards, CloseReason, DEFAULT_ACTION, ListView, Notification, NotificationEvent, NotificationServer,
         RECORDING_ID, SCREENSHOT_ID, SHOW_IN_FILES, Tray,
@@ -70,18 +69,20 @@ use crate::{
     painter::{Cached, Look, Painter},
     panel::{ClockStyle, Notice, Panel, PanelContent, clock_text},
     permission::Permissions,
+    portraits::Portraits,
     recording::{self, Recorder},
     run_dialog::{EarlierCommands, RunDialog},
     scene::Scene,
     screen_keyboard::{self, Need, Presser, ScreenKeyboard},
     screenshot::{self, Screenshots},
     search::Search,
-    session::{Ending, SessionLink},
+    session::{Ending, SessionLink, has_other_users},
     sharing::Sharing,
     status::Status,
+    stuck_dialog::StuckDialog,
     swipe::{Moved, SwipeState},
     switcher::{Choice, ItemPicture, Switcher, SwitcherItem},
-    system_menu::{self, RowAction, Switches, SystemContent, SystemMenu, slider_level},
+    system_menu::{self, RowAction, Switches, SystemContent, SystemMenu, Ways, slider_level},
     targets::{SettingsPage, SliderKind, SubMenu, Target, Targets},
     title_bars::TitleBars,
     unlock::Unlocker,
@@ -94,6 +95,9 @@ const SHORTCUTS_GIVEN: LevelContent = LevelContent {
     symbol: "input-keyboard-symbolic",
     detail: PopupDetail::Text("Press Super + Escape to use the desktop’s shortcuts"),
 };
+/// The room that the menu of the clock leaves free at the bottom of the screen.
+const CALENDAR_MARGIN: f32 = 12.0;
+
 /// The kind of text on the clipboard.
 const COPIED_TEXT: &str = "text/plain;charset=utf-8";
 /// How often the battery and network are read.
@@ -136,7 +140,10 @@ pub struct RunomeShell {
     other_screens: Vec<OtherScreen>,
     /// The menu of a right click.
     context_menu: Option<ContextMenu>,
-    run_dialog: Option<RunDialog>,
+    entry_dialog: Option<EntryDialog>,
+    stuck_dialog: Option<StuckDialog>,
+    /// The calendars and the weather, which the login screen does without.
+    agenda: Option<Agenda>,
     earlier_commands: EarlierCommands,
     switcher: Switcher,
     shortcuts: ShortcutState,
@@ -200,6 +207,9 @@ pub struct RunomeShell {
     has_battery_percentage: bool,
     /// Whether the pointer is in the corner that opened the overview.
     is_in_corner: bool,
+    /// When the button in the top left corner was clicked last.
+    corner_clicked_at: Option<Instant>,
+    night: Night,
     /// Any day of the month the calendar shows.
     month: Date,
     status: Status,
@@ -353,8 +363,12 @@ impl RunomeShell {
             has_hot_corner: false,
             has_battery_percentage: false,
             is_in_corner: false,
+            corner_clicked_at: None,
+            night: Night::default(),
             context_menu: None,
-            run_dialog: None,
+            entry_dialog: None,
+            stuck_dialog: None,
+            agenda: None,
             earlier_commands: EarlierCommands::default(),
             switcher: Switcher::default(),
             shortcuts: ShortcutState::default(),
@@ -426,13 +440,24 @@ impl RunomeShell {
             look: self.painter.look,
             battery: self.status.battery,
             hovered: self.hovered.filter(|target| target.is_in_menu()),
+            has_buttons: true,
+            can_capture: true,
             can_lock: self.unlocker.is_some(),
             has_settings,
             sliders: devices.map(system_menu::sliders).unwrap_or_default(),
-            tiles: system_menu::tiles(devices, self.switches()),
+            tiles: system_menu::tiles(devices, Some(self.switches())),
             list: self
                 .sub_menu
-                .and_then(|kind| system_menu::list(kind, devices, self.session.is_some(), has_settings)),
+                .and_then(|kind| system_menu::list(kind, devices, self.ways_to_leave(), has_settings)),
+        }
+    }
+
+    /// Returns which ways to leave the desktop offers.
+    fn ways_to_leave(&self) -> Ways {
+        match &self.session {
+            Some(_) if has_other_users() => Ways::Shared,
+            Some(_) => Ways::All,
+            None => Ways::LogOut,
         }
     }
 
@@ -455,12 +480,8 @@ impl RunomeShell {
     }
 
     fn set_slider(&mut self, slider: SliderKind, level: f32) {
-        let Some(devices) = &mut self.devices else {
-            return;
-        };
-        match slider {
-            SliderKind::Volume => devices.sound.set_volume(level),
-            SliderKind::Brightness => devices.brightness.set(level),
+        if let Some(devices) = &mut self.devices {
+            devices.set_slider(slider, level);
         }
     }
 
@@ -628,44 +649,8 @@ impl RunomeShell {
 
     /// Reacts to a click on a tile for a device.
     fn toggle_device(&mut self, target: Target) {
-        let Some(devices) = &mut self.devices else {
-            return;
-        };
-        match target {
-            Target::MuteSpeaker => devices.sound.toggle_speaker(),
-            Target::Wireless => devices.network.request(!devices.network.state().is_on),
-            Target::Bluetooth => {
-                let is_on = devices.bluetooth.state().is_on;
-                devices.bluetooth.request(BluetoothRequest::Power(!is_on));
-            }
-            Target::PowerMode => {
-                if let Some(mode) = devices.power_mode.state().next() {
-                    devices.power_mode.request(mode);
-                }
-            }
-            Target::Wired => {
-                let state = devices.wired.state();
-                let connected = state.devices.iter().find(|device| device.is_connected).cloned();
-                let waiting = state.devices.iter().find(|device| device.has_cable).cloned();
-                match (connected, waiting) {
-                    (Some(device), _) => devices.wired.request(WiredRequest::Disconnect(device)),
-                    (None, Some(device)) => devices.wired.request(WiredRequest::Connect(device)),
-                    (None, None) => {}
-                }
-            }
-            Target::Tunnels => {
-                let tunnels = devices.tunnels.state().clone();
-                let running: Vec<Tunnel> = tunnels.iter().filter(|tunnel| tunnel.is_on()).cloned().collect();
-                if let Some(first) = tunnels.into_iter().next().filter(|_| running.is_empty()) {
-                    devices.tunnels.request(TunnelRequest::Switch(first, true));
-                }
-                for tunnel in running {
-                    devices.tunnels.request(TunnelRequest::Switch(tunnel, false));
-                }
-            }
-            Target::Airplane => devices.airplane.toggle(),
-            Target::KeyboardLight => devices.keyboard_light.toggle(),
-            _ => {}
+        if let Some(devices) = &mut self.devices {
+            devices.toggle(target);
         }
     }
 
@@ -675,18 +660,7 @@ impl RunomeShell {
         let Some(devices) = &mut self.devices else {
             return;
         };
-        devices.wifi = None;
-        if list != Some(SubMenu::Wireless) {
-            return;
-        }
-        let waker = compositor.waker();
-        match ServiceLink::start(move || waker.wake()) {
-            Ok(mut wifi) => {
-                wifi.request(WifiRequest::Search);
-                devices.wifi = Some(wifi);
-            }
-            Err(error) => warn!(%error, "The networks cannot be listed"),
-        }
+        devices.follow_networks((list == Some(SubMenu::Wireless)).then(|| compositor.waker()));
     }
 
     /// Does what a row of the open list says.
@@ -699,61 +673,32 @@ impl RunomeShell {
                 self.menu = None;
                 self.sleep();
             }
+            RowAction::SwitchUser => {
+                self.menu = None;
+                self.switch_user(compositor);
+            }
             RowAction::Leave(ending) => self.ask_to_leave(ending),
             RowAction::Settings(page) => self.open_settings_page(compositor, page),
             RowAction::Network(network) => self.join_network(compositor, network),
-            RowAction::StopHotspot => {
-                if let Some(wifi) = self.devices.as_mut().and_then(|devices| devices.wifi.as_mut()) {
-                    wifi.request(WifiRequest::StopHotspot);
-                }
-            }
-            RowAction::Speaker(speaker) => {
+            other => {
                 if let Some(devices) = &mut self.devices {
-                    devices.sound.use_device(Direction::Output, &speaker);
-                }
-            }
-            RowAction::Device(device) => {
-                if let Some(devices) = &mut self.devices {
-                    let request = if device.is_connected {
-                        BluetoothRequest::Disconnect(device)
-                    } else {
-                        // Devices in the list are paired already and ask nothing.
-                        BluetoothRequest::Connect(device, PairingDesk::new(channel().0, || {}))
-                    };
-                    devices.bluetooth.request(request);
-                }
-            }
-            RowAction::Tunnel(tunnel) => {
-                if let Some(devices) = &mut self.devices {
-                    let is_on = tunnel.is_on();
-                    devices.tunnels.request(TunnelRequest::Switch(tunnel, !is_on));
-                }
-            }
-            RowAction::PowerMode(mode) => {
-                if let Some(devices) = &mut self.devices {
-                    devices.power_mode.request(mode);
+                    system_menu::use_device(other, devices);
                 }
             }
         }
     }
 
-    /// Joins a network, or leaves the one in use.
     fn join_network(&mut self, compositor: &mut Compositor, network: Network) {
-        let needs_login = network.protection.needs_login() && !network.is_known;
-        if needs_login {
+        let name = network.name.clone();
+        let is_done = self
+            .devices
+            .as_mut()
+            .is_some_and(|devices| devices.switch_network(network));
+        if !is_done {
             // The settings ask for the password.
             let page = SettingsPage::Wireless.argument().to_owned();
-            self.open_settings_with(compositor, [page, network.name]);
-            return;
+            self.open_settings_with(compositor, [page, name]);
         }
-        let Some(wifi) = self.devices.as_mut().and_then(|devices| devices.wifi.as_mut()) else {
-            return;
-        };
-        wifi.request(if network.is_connected {
-            WifiRequest::Disconnect
-        } else {
-            WifiRequest::Connect(network, None)
-        });
     }
 
     /// Changes the style at once and asks the settings to remember it.
@@ -831,10 +776,10 @@ impl RunomeShell {
     }
 
     /// Gives the screens warm colors in the evening and takes them away in the morning.
-    fn follow_night(&self, compositor: &mut Compositor, clock: &ZonedDateTime) {
+    fn follow_night(&mut self, compositor: &mut Compositor, clock: &ZonedDateTime) {
         let hour = u8::try_from(clock.hour()).unwrap_or_default();
         let link = self.settings_link.as_ref();
-        compositor.set_warmth(link.and_then(|link| link.settings().warmth_at(hour)));
+        compositor.set_warmth(link.and_then(|link| self.night.warmth(link.settings(), hour)));
     }
 
     /// Opens the overview when the pointer arrives in the top left corner.
@@ -1080,6 +1025,68 @@ impl RunomeShell {
         }
     }
 
+    /// Returns what the open menu of the clock shows.
+    fn calendar_content(&self, clock: &ZonedDateTime) -> CalendarContent {
+        let settings = self.settings_link.as_ref().map(|link| link.settings().clone());
+        let settings = settings.unwrap_or_default();
+        let agenda = self.agenda.as_ref();
+        CalendarContent {
+            look: self.painter.look,
+            today: clock.date(),
+            month: self.month,
+            selected: agenda.map_or(clock.date(), |agenda| agenda.selected),
+            busy_days: agenda.map(|agenda| agenda.busy_days(self.month)).unwrap_or_default(),
+            cards: agenda.map(|agenda| agenda.cards(&settings, clock)).unwrap_or_default(),
+            room_height: self.screen.height - PANEL_HEIGHT - CALENDAR_MARGIN,
+            hovered: self.hovered.filter(|target| {
+                matches!(
+                    target,
+                    Target::PreviousMonth
+                        | Target::NextMonth
+                        | Target::Today
+                        | Target::CalendarDay(_)
+                        | Target::AddEvent
+                        | Target::RemoveEvent(_)
+                        | Target::WorldClocks
+                        | Target::Weather
+                        | Target::ClearNotifications
+                )
+            }),
+            has_messages: !self.tray.notifications().is_empty(),
+        }
+    }
+
+    /// Moves the selected day by a month, so that its events are always among those that are known.
+    fn show_month_beside(&mut self, is_next: bool) {
+        let step = 1.month();
+        self.select_day(if is_next {
+            self.month.saturating_add(step)
+        } else {
+            self.month.saturating_sub(step)
+        });
+    }
+
+    /// Shows the events of a day, and its month when it belongs to another one.
+    fn select_day(&mut self, day: Date) {
+        self.month = day;
+        if let Some(agenda) = &mut self.agenda {
+            agenda.selected = day;
+        }
+    }
+
+    /// Takes in new events and the weather while the menu of the clock is open.
+    fn follow_agenda(&mut self) {
+        let Some(agenda) = &mut self.agenda else {
+            return;
+        };
+        if let Some(problem) = agenda.refresh() {
+            warn!(problem, "The calendar was not changed");
+        }
+        if self.menu == Some(Menu::Calendar) {
+            agenda.follow_month(self.month);
+        }
+    }
+
     fn paint_panel(&mut self, compositor: &Compositor, clock: &ZonedDateTime, scene: &mut Scene) {
         let is_overview = self.overview.is_open();
         let content = PanelContent {
@@ -1108,26 +1115,15 @@ impl RunomeShell {
         };
         let mut front = Scene::default();
         let places = self.panel.paint(content, &mut self.painter, &mut front);
-        let (look, hovered, width) = (self.painter.look, self.hovered, self.screen.width);
+        let (hovered, width) = (self.hovered, self.screen.width);
         let mut opened = Scene::default();
         match self.menu {
             Some(Menu::Calendar) => {
-                let area = message_area(places.clock, width);
+                let content = self.calendar_content(clock);
+                let area = message_area(&content, places.clock, width);
                 let list = (&self.tray, &self.list_view);
                 self.cards
                     .paint_list(list, &self.apps, (area, hovered), &mut self.painter, &mut opened);
-                let content = CalendarContent {
-                    look,
-                    today: clock.date(),
-                    month: self.month,
-                    hovered: hovered.filter(|target| {
-                        matches!(
-                            target,
-                            Target::PreviousMonth | Target::NextMonth | Target::Today | Target::ClearNotifications
-                        )
-                    }),
-                    has_messages: !self.tray.notifications().is_empty(),
-                };
                 self.menus
                     .paint_calendar(content, places.clock, width, &mut self.painter, &mut opened);
             }
@@ -1166,8 +1162,11 @@ impl RunomeShell {
             self.dialog_picture
                 .paint(dialog, room, self.hovered, &shade, &mut self.painter, &mut opened);
         }
-        if let Some(dialog) = &mut self.run_dialog {
+        if let Some(dialog) = &mut self.entry_dialog {
             dialog.paint(room, &shade, &mut self.painter, &mut opened);
+        }
+        if let Some(dialog) = &mut self.stuck_dialog {
+            dialog.paint(room, self.hovered, &shade, &mut self.painter, &mut opened);
         }
         if let Some(permissions) = &mut self.permissions {
             let state = (self.hovered, compositor.is_caps_lock_on());
@@ -1386,8 +1385,24 @@ impl RunomeShell {
             devices.brightness.read();
         }
         self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
-        self.month = ZonedDateTime::now().date();
+        self.select_day(ZonedDateTime::now().date());
+        if let Some(agenda) = self.agenda.as_mut().filter(|_| self.menu == Some(Menu::Calendar)) {
+            agenda.read_month(self.month);
+        }
         self.sub_menu = None;
+    }
+
+    /// Opens or closes the overview, or goes on to the applications after the second of two quick clicks.
+    fn click_corner(&mut self, now: Instant) {
+        let last = self.corner_clicked_at.replace(now);
+        let is_second = last.is_some_and(|last| now.duration_since(last) <= DOUBLE_PRESS_TIME);
+        if is_second {
+            self.corner_clicked_at = None;
+            self.menu = None;
+            self.overview.show(stage::APPS);
+        } else {
+            self.toggle_overview(stage::WINDOWS);
+        }
     }
 
     fn toggle_overview(&mut self, target: f32) {
@@ -1759,12 +1774,26 @@ impl RunomeShell {
 
     fn clicked(&mut self, compositor: &mut Compositor, target: Target) {
         match target {
-            Target::Activities => self.toggle_overview(stage::WINDOWS),
+            Target::Activities => self.click_corner(Instant::now()),
             Target::Clock => self.toggle_menu(Menu::Calendar),
             Target::SystemMenu => self.toggle_menu(Menu::System),
-            Target::PreviousMonth => self.month = self.month.first_of_month().saturating_sub(1.month()),
-            Target::NextMonth => self.month = self.month.first_of_month().saturating_add(1.month()),
-            Target::Today => self.month = ZonedDateTime::now().date(),
+            Target::PreviousMonth => self.show_month_beside(false),
+            Target::NextMonth => self.show_month_beside(true),
+            Target::Today => self.select_day(ZonedDateTime::now().date()),
+            Target::CalendarDay(offset) => self.select_day(first_shown_day(self.month).saturating_add(offset.days())),
+            Target::AddEvent => {
+                let day = self.agenda.as_ref().map_or(self.month, |agenda| agenda.selected);
+                self.menu = None;
+                self.entry_dialog = Some(EntryDialog::Event(EventDialog::new(day)));
+            }
+            Target::RemoveEvent(place) => {
+                if let Some(agenda) = &mut self.agenda
+                    && let Some(id) = agenda.event_id(place)
+                {
+                    agenda.remove(id);
+                }
+            }
+            Target::WorldClocks | Target::Weather => self.open_settings_page(compositor, SettingsPage::DateTime),
             Target::DarkStyle => self.toggle_scheme(),
             Target::RotationLock => self.toggle_rotation_lock(),
             Target::Tiling => self.toggle_tiling(false),
@@ -1855,7 +1884,11 @@ impl RunomeShell {
             | Target::GreeterBack
             | Target::GreeterDesktops
             | Target::GreeterDesktop(_)
-            | Target::GreeterPower(_) => {}
+            | Target::GreeterAssistance
+            | Target::LargeText
+            | Target::RevealAnswer
+            | Target::SubmitAnswer
+            | Target::SwitchUser => {}
             Target::Surface | Target::Slider(_) => {}
         }
     }
@@ -1866,13 +1899,16 @@ impl RunomeShell {
         }
         self.menu = None;
         self.context_menu = None;
-        self.run_dialog = None;
+        self.entry_dialog = None;
+        self.stuck_dialog = None;
         self.dialog = None;
         if let Some(permissions) = &mut self.permissions {
             permissions.forget_typed();
         }
         self.switcher.finish();
-        self.lock_screen = Some(LockScreen::new());
+        let user = LockedUser::current();
+        let portraits = Portraits::of_account(&user.account, compositor.waker());
+        self.lock_screen = Some(LockScreen::new(user, portraits));
         compositor.lock();
     }
 
@@ -1904,6 +1940,21 @@ impl RunomeShell {
         }
         if self.until_lock(compositor) == Some(Duration::ZERO) {
             self.lock(compositor);
+        }
+    }
+
+    /// Lets somebody else log in while this desktop waits behind its lock.
+    fn switch_user(&mut self, compositor: &mut Compositor) {
+        self.lock(compositor);
+        if let Some(session) = &self.session {
+            session.switch_user();
+        }
+    }
+
+    /// Checks a password that is complete.
+    fn check_password(&self, compositor: &Compositor, password: Option<Zeroizing<String>>) {
+        if let Some((password, unlocker)) = password.zip(self.unlocker.as_ref()) {
+            unlocker.check(password, compositor.waker());
         }
     }
 
@@ -1959,6 +2010,7 @@ impl RunomeShell {
                 is_caps_lock_on: compositor.is_caps_lock_on(),
                 wallpaper: &wallpaper,
                 shade: &shade,
+                hovered: self.hovered,
             };
             lock_screen.paint(&around, &mut self.painter, &mut scene);
         }
@@ -2001,9 +2053,14 @@ impl RunomeShell {
         self.sharing.as_ref().is_some_and(Sharing::is_asking)
     }
 
+    /// Whether the desktop itself asks something.
+    fn has_own_dialog(&self) -> bool {
+        self.dialog.is_some() || self.entry_dialog.is_some() || self.stuck_dialog.is_some()
+    }
+
     /// Whether a dialog waits for an answer, which comes before everything else.
     fn has_dialog(&self) -> bool {
-        self.dialog.is_some() || self.run_dialog.is_some() || self.is_asking_permission() || self.is_asking_to_share()
+        self.has_own_dialog() || self.is_asking_permission() || self.is_asking_to_share()
     }
 
     fn close_question(&mut self) {
@@ -2011,7 +2068,7 @@ impl RunomeShell {
             permissions.cancel();
         } else if let Some(sharing) = self.sharing.as_mut().filter(|sharing| sharing.is_asking()) {
             sharing.cancel();
-        } else if self.run_dialog.take().is_none() {
+        } else if self.entry_dialog.take().is_none() && self.stuck_dialog.take().is_none() {
             self.dialog = None;
         }
     }
@@ -2021,12 +2078,25 @@ impl RunomeShell {
             permissions.confirm();
         } else if let Some(sharing) = self.sharing.as_mut().filter(|sharing| sharing.is_asking()) {
             sharing.confirm(compositor);
-        } else if let Some(dialog) = &mut self.run_dialog {
-            if let Some(command) = dialog.command() {
-                self.earlier_commands.add(dialog.text().trim());
-                compositor.launch(&command);
-                self.run_dialog = None;
+        } else if let Some(dialog) = &mut self.entry_dialog {
+            let text = dialog.text().trim().to_owned();
+            let Some(answer) = dialog.answer() else {
+                return;
+            };
+            self.entry_dialog = None;
+            match answer {
+                Answer::Command(command) => {
+                    self.earlier_commands.add(&text);
+                    compositor.launch(&command);
+                }
+                Answer::Event(event) => {
+                    if let Some(agenda) = &mut self.agenda {
+                        agenda.add(event);
+                    }
+                }
             }
+        } else if let Some(dialog) = self.stuck_dialog.take() {
+            compositor.end_program(dialog.window);
         } else {
             self.leave(compositor);
         }
@@ -2034,8 +2104,7 @@ impl RunomeShell {
 
     /// Shows the next question for a password once nothing else is open.
     fn follow_permissions(&mut self) {
-        let is_busy = self.dialog.is_some()
-            || self.run_dialog.is_some()
+        let is_busy = self.has_own_dialog()
             || self.is_asking_to_share()
             || self.screenshots.is_asking()
             || self.switcher.is_open()
@@ -2051,8 +2120,7 @@ impl RunomeShell {
 
     /// Follows the programs that see the screen, and shows the next question of one once nothing else is open.
     fn follow_sharing(&mut self, compositor: &mut Compositor) {
-        let is_busy = self.dialog.is_some()
-            || self.run_dialog.is_some()
+        let is_busy = self.has_own_dialog()
             || self.is_asking_permission()
             || self.screenshots.is_asking()
             || self.switcher.is_open()
@@ -2224,6 +2292,10 @@ impl Shell for RunomeShell {
             Ok(link) => self.settings_link = Some(link),
             Err(error) => error!(%error, "Could not follow the settings"),
         }
+        match Agenda::start(&compositor.waker()) {
+            Ok(agenda) => self.agenda = Some(agenda),
+            Err(error) => error!(%error, "There is no calendar"),
+        }
         match Devices::start(&compositor.waker()) {
             Ok(devices) => self.devices = Some(devices),
             Err(error) => error!(%error, "Could not follow the devices"),
@@ -2286,6 +2358,10 @@ impl Shell for RunomeShell {
         self.follow_keyboard(compositor);
         self.follow_choice(compositor, now);
         self.follow_reader(compositor);
+        self.follow_agenda();
+        // The program may have ended on its own.
+        self.stuck_dialog
+            .take_if(|dialog| compositor.window(dialog.window).is_none());
         compositor.redraw_after(self.next_paint(compositor, &clock));
         if self.lock_screen.is_some() {
             if !was_locked {
@@ -2472,6 +2548,7 @@ impl Shell for RunomeShell {
             return true;
         }
         if self.lock_screen.is_some() {
+            self.hovered = self.targets.at(position);
             return true;
         }
         if self.screenshots.is_asking() {
@@ -2513,8 +2590,13 @@ impl Shell for RunomeShell {
         if let Some(lock_screen) = &mut self.lock_screen {
             self.pressed = None;
             if is_pressed {
-                lock_screen.ask();
+                let target = self.targets.at(position);
+                let password = lock_screen.clicked(target);
                 self.keyboard.invite();
+                self.check_password(compositor, password);
+                if target == Some(Target::SwitchUser) {
+                    self.switch_user(compositor);
+                }
             }
             return true;
         }
@@ -2615,6 +2697,13 @@ impl Shell for RunomeShell {
         is_free && is_overview && !self.overview.grid.is_folder_open() && !self.keyboard.covers(position)
     }
 
+    fn swipes_with_two_fingers(&self) -> bool {
+        let settings = self.settings_link.as_ref().map(|link| link.settings());
+        let is_allowed = settings.is_none_or(|settings| settings.has_two_finger_pages);
+        let is_covered = self.lock_screen.is_some() || self.has_dialog();
+        is_allowed && !is_covered && self.overview.is_open() && !self.overview.is_searching()
+    }
+
     fn swiped(&mut self, compositor: &mut Compositor, swipe: Swipe) {
         match swipe {
             Swipe::Moved { axis, steps } => {
@@ -2655,6 +2744,9 @@ impl Shell for RunomeShell {
         } else if self.scroll_rest.abs() >= 1.0 && self.overview.is_open() && !self.overview.is_searching() {
             self.step_view(compositor, self.scroll_rest > 0.0);
             self.scroll_rest = 0.0;
+        } else if self.scroll_rest.abs() >= 1.0 && matches!(target, Some(Target::CalendarDay(_))) {
+            self.show_month_beside(self.scroll_rest > 0.0);
+            self.scroll_rest = 0.0;
         } else if self.scroll_rest.abs() >= 1.0 && self.menu == Some(Menu::Calendar) {
             let count = self.tray.notifications().len();
             self.list_view.scroll(self.scroll_rest > 0.0, count);
@@ -2686,9 +2778,7 @@ impl Shell for RunomeShell {
     fn key(&mut self, compositor: &mut Compositor, press: KeyPress) {
         if let Some(lock_screen) = &mut self.lock_screen {
             let password = lock_screen.key(press);
-            if let Some((password, unlocker)) = password.zip(self.unlocker.as_ref()) {
-                unlocker.check(password, compositor.waker());
-            }
+            self.check_password(compositor, password);
             return;
         }
         if self.screenshots.is_asking() {
@@ -2704,7 +2794,7 @@ impl Shell for RunomeShell {
                 _ => {
                     if let Some(permissions) = self.permissions.as_mut().filter(|permissions| permissions.is_open()) {
                         permissions.key(press);
-                    } else if let Some(dialog) = &mut self.run_dialog {
+                    } else if let Some(dialog) = &mut self.entry_dialog {
                         dialog.key(press);
                     } else if let Some(sharing) = &mut self.sharing {
                         sharing.key(press);
@@ -2784,7 +2874,8 @@ impl Shell for RunomeShell {
             ShellAction::RunCommand => {
                 self.menu = None;
                 self.overview.hide();
-                self.run_dialog = Some(RunDialog::new(self.earlier_commands.clone()));
+                let dialog = RunDialog::new(self.earlier_commands.clone());
+                self.entry_dialog = Some(EntryDialog::Run(dialog));
             }
             ShellAction::LogOut => self.ask_to_leave(Ending::LogOut),
             ShellAction::OpenPinned(place) => {
@@ -2815,6 +2906,25 @@ impl Shell for RunomeShell {
 
     fn shortcuts_given(&mut self, _compositor: &mut Compositor) {
         self.level_popup.show(SHORTCUTS_GIVEN, Instant::now());
+    }
+
+    fn stopped_answering(&mut self, compositor: &mut Compositor, window: WindowId) {
+        // The next click into the window brings the question back.
+        if self.has_dialog() || self.screenshots.is_asking() || self.lock_screen.is_some() {
+            return;
+        }
+        let Some(managed) = compositor.window(window) else {
+            return;
+        };
+        let app = self.apps.of_window(&managed.app_id());
+        let name = app.map_or_else(|| managed.title(), |app| self.apps.apps()[app].name.clone());
+        self.menu = None;
+        self.context_menu = None;
+        self.stuck_dialog = Some(StuckDialog::new(window, &name));
+    }
+
+    fn answers_again(&mut self, window: WindowId) {
+        self.stuck_dialog.take_if(|dialog| dialog.window == window);
     }
 
     fn picture_taken(&mut self, compositor: &mut Compositor, picture: Option<Picture>) {

@@ -9,8 +9,11 @@ use zeroize::Zeroizing;
 use crate::{
     dialog_parts::{Spoken, SpokenField},
     painter::{Cached, Look, Painter},
-    prompt::{Entered, PROMPT_SIZE, Prompt, draw_prompt},
+    portraits::Portraits,
+    prompt::{Entered, Prompt, PromptPicture, draw_round_button},
     scene::Scene,
+    session::has_other_users,
+    targets::Target,
     typing,
     unlock::Answer,
 };
@@ -35,10 +38,16 @@ enum Stage {
 pub struct LockScreen {
     stage: Stage,
     password: Zeroizing<String>,
+    /// Whether the password can be read on the screen.
+    is_revealed: bool,
     message: String,
-    user_name: String,
+    user: LockedUser,
+    portraits: Portraits,
+    /// Whether somebody else may want to log in.
+    is_shared: bool,
+    switch_button: Cached<(Look, bool)>,
     clock: Cached<(Look, String, String)>,
-    prompt: Cached<Prompt>,
+    prompt: PromptPicture,
 }
 
 /// The desktop around the lock screen.
@@ -51,27 +60,45 @@ pub struct Surroundings<'a> {
     pub is_caps_lock_on: bool,
     pub wallpaper: &'a Texture,
     pub shade: &'a Texture,
+    pub hovered: Option<Target>,
 }
 
-/// Returns the full name of the user, or the account name without one.
-fn user_name() -> String {
-    let user = User::from_uid(getuid()).ok().flatten();
-    user.map_or_else(String::new, |user| {
+/// Who locked the desktop.
+#[derive(Clone, Debug, Default)]
+pub struct LockedUser {
+    pub account: String,
+    /// The name people use, which is the account name without a better one.
+    full_name: String,
+}
+
+impl LockedUser {
+    /// Returns who uses this desktop.
+    pub fn current() -> Self {
+        let Some(user) = User::from_uid(getuid()).ok().flatten() else {
+            return Self::default();
+        };
         let details = user.gecos.to_string_lossy().into_owned();
-        let full_name = details.split(',').next().unwrap_or_default().trim().to_owned();
-        if full_name.is_empty() { user.name } else { full_name }
-    })
+        let full_name = details.split(',').next().unwrap_or_default().trim();
+        Self {
+            full_name: if full_name.is_empty() { &user.name } else { full_name }.to_owned(),
+            account: user.name,
+        }
+    }
 }
 
 impl LockScreen {
-    pub fn new() -> Self {
+    pub fn new(user: LockedUser, portraits: Portraits) -> Self {
         Self {
             stage: Stage::Clock,
             password: typing::empty_text(),
+            is_revealed: false,
             message: String::new(),
-            user_name: user_name(),
+            user,
+            portraits,
+            is_shared: has_other_users(),
+            switch_button: Cached::default(),
             clock: Cached::default(),
-            prompt: Cached::default(),
+            prompt: PromptPicture::default(),
         }
     }
 
@@ -95,18 +122,35 @@ impl LockScreen {
         match press.key {
             Keysym::Escape => {
                 self.password = typing::empty_text();
+                self.is_revealed = false;
                 self.message.clear();
                 self.stage = Stage::Clock;
                 return None;
             }
-            Keysym::Return | Keysym::KP_Enter if self.stage == Stage::Asking => {
-                self.message.clear();
-                self.stage = Stage::Checking;
-                return Some(typing::take(&mut self.password));
-            }
+            Keysym::Return | Keysym::KP_Enter if self.stage == Stage::Asking => return self.submit(),
             _ => typing::edit(&mut self.password, press),
         }
         self.stage = Stage::Asking;
+        None
+    }
+
+    fn submit(&mut self) -> Option<Zeroizing<String>> {
+        if self.stage != Stage::Asking {
+            return None;
+        }
+        self.message.clear();
+        self.is_revealed = false;
+        self.stage = Stage::Checking;
+        Some(typing::take(&mut self.password))
+    }
+
+    /// Reacts to a click and returns the password once it is complete.
+    pub fn clicked(&mut self, target: Option<Target>) -> Option<Zeroizing<String>> {
+        match target {
+            Some(Target::SubmitAnswer) => return self.submit(),
+            Some(Target::RevealAnswer) => self.is_revealed = !self.is_revealed,
+            _ => self.ask(),
+        }
         None
     }
 
@@ -131,7 +175,7 @@ impl LockScreen {
         Spoken {
             field: self.is_asking().then_some(field),
             note: self.note(is_caps_lock_on),
-            ..Spoken::new("Locked", self.user_name.clone(), "")
+            ..Spoken::new("Locked", self.user.full_name.clone(), "")
         }
     }
 
@@ -152,8 +196,11 @@ impl LockScreen {
     }
 
     pub fn paint(&mut self, around: &Surroundings<'_>, painter: &mut Painter, scene: &mut Scene) {
-        let screen = around.screen;
-        let whole = Rect::from_size(screen);
+        self.portraits.refresh();
+        if self.is_shared && self.is_asking() {
+            self.paint_switch_button(around, painter, scene);
+        }
+        let whole = Rect::from_size(around.screen);
         let room = around.room;
         let middle = |y: f32| Point::new((room.width / 2.0).round(), y.round());
         if self.stage == Stage::Clock {
@@ -170,17 +217,48 @@ impl LockScreen {
         } else {
             let content = Prompt {
                 look: painter.look,
-                title: self.user_name.clone(),
+                portrait: self.portraits.get(&self.user.account).cloned(),
+                title: self.user.full_name.clone(),
                 hint: self.hint().to_owned(),
-                entered: Entered::Dots(self.password.chars().count()),
+                entered: if self.is_revealed {
+                    Entered::Text(self.password.to_string())
+                } else {
+                    Entered::Dots(self.password.chars().count())
+                },
                 message: self.note(around.is_caps_lock_on),
+                is_asking: self.stage == Stage::Asking,
+                is_secret: true,
+                can_go_back: false,
+                hovered: around.hovered,
             };
-            let texture = self.prompt.get(content, |content| draw_prompt(content, painter));
-            let rect = Rect::centered_at(middle(room.height / 2.0), PROMPT_SIZE);
-            scene.picture(&texture, rect, 1.0);
+            self.prompt.paint(content, room, painter, scene);
         }
         scene.picture(around.shade, whole, SHADE_OPACITY);
         scene.picture(around.wallpaper, whole, 1.0);
+    }
+}
+
+impl LockScreen {
+    fn paint_switch_button(&mut self, around: &Surroundings<'_>, painter: &mut Painter, scene: &mut Scene) {
+        const SIZE: f32 = 48.0;
+        const EDGE_GAP: f32 = 32.0;
+        let is_lit = around.hovered == Some(Target::SwitchUser);
+        let texture = self.switch_button.get((painter.look, is_lit), |_| {
+            let size = Size::new(SIZE, SIZE);
+            let mut canvas = painter.canvas(size);
+            draw_round_button(
+                &mut canvas,
+                painter,
+                Rect::from_size(size),
+                "system-users-symbolic",
+                is_lit,
+            );
+            Texture::new(&canvas)
+        });
+        let room = around.room;
+        let corner = Rect::new(room.width - EDGE_GAP - SIZE, room.height - EDGE_GAP - SIZE, SIZE, SIZE);
+        scene.picture(&texture, corner, 1.0);
+        scene.target(corner, Target::SwitchUser);
     }
 }
 
@@ -214,7 +292,7 @@ mod tests {
 
     #[test]
     fn the_first_key_already_counts() {
-        let mut screen = LockScreen::new();
+        let mut screen = LockScreen::new(LockedUser::default(), Portraits::default());
         typed(&mut screen, "pässs");
         screen.key(press(Keysym::BackSpace, None));
         let password = screen
@@ -226,7 +304,7 @@ mod tests {
 
     #[test]
     fn nothing_is_typed_while_a_password_is_checked() {
-        let mut screen = LockScreen::new();
+        let mut screen = LockScreen::new(LockedUser::default(), Portraits::default());
         typed(&mut screen, "one");
         assert!(screen.key(press(Keysym::Return, None)).is_some());
         assert!(screen.key(press(Keysym::Return, None)).is_none());
@@ -237,8 +315,22 @@ mod tests {
     }
 
     #[test]
+    fn the_password_shows_until_it_is_sent() {
+        let mut screen = LockScreen::new(LockedUser::default(), Portraits::default());
+        typed(&mut screen, "one");
+        assert!(screen.clicked(Some(Target::RevealAnswer)).is_none() && screen.is_revealed);
+        let password = screen.clicked(Some(Target::SubmitAnswer));
+        assert_eq!(password.as_deref().map(String::as_str), Some("one"));
+        assert!(!screen.is_revealed);
+        assert!(
+            screen.clicked(Some(Target::SubmitAnswer)).is_none(),
+            "one check at a time"
+        );
+    }
+
+    #[test]
     fn enter_on_the_clock_only_shows_the_question() {
-        let mut screen = LockScreen::new();
+        let mut screen = LockScreen::new(LockedUser::default(), Portraits::default());
         assert!(screen.key(press(Keysym::Return, None)).is_none());
         assert_eq!(screen.stage, Stage::Asking);
         screen.key(press(Keysym::Escape, None));

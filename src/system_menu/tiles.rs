@@ -143,9 +143,25 @@ fn keyboard_light_tile(devices: &Devices) -> Option<Tile> {
     Some(Tile::new(Target::KeyboardLight, "Keyboard", symbol, level > 0.0))
 }
 
-/// Lists the tiles for what this computer has.
-pub fn tiles(devices: Option<&Devices>, switches: Switches) -> Vec<Tile> {
-    let of_devices = |find: fn(&Devices) -> Option<Tile>| devices.and_then(find);
+/// Lists the tiles that make the login screen easier to use.
+pub fn assistance_tiles(has_large_text: bool, has_keyboard: bool) -> Vec<Tile> {
+    let large_text = Tile::new(
+        Target::LargeText,
+        "Large Text",
+        "font-x-generic-symbolic",
+        has_large_text,
+    );
+    let keyboard = Tile::new(
+        Target::ScreenKeyboard,
+        "Screen Keyboard",
+        "input-keyboard-symbolic",
+        has_keyboard,
+    );
+    vec![large_text, keyboard]
+}
+
+/// Lists the tiles that change the desktop of a user.
+fn personal_tiles(switches: Switches) -> [Tile; 4] {
     let night_light = Tile::new(
         Target::NightLight,
         "Night Light",
@@ -173,19 +189,28 @@ pub fn tiles(devices: Option<&Devices>, switches: Switches) -> Vec<Tile> {
         "view-dual-symbolic",
         switches.tiles_windows,
     );
+    [night_light, dark_style, do_not_disturb, side_by_side]
+}
+
+/// Lists the tiles for what this computer has, without those of a user while nobody is logged in.
+pub fn tiles(devices: Option<&Devices>, switches: Option<Switches>) -> Vec<Tile> {
+    let of_devices = |find: fn(&Devices) -> Option<Tile>| devices.and_then(find);
+    let [night_light, dark_style, do_not_disturb, side_by_side] =
+        switches.map_or([const { None }; 4], |switches| personal_tiles(switches).map(Some));
+    let rotation = devices.zip(switches);
     let tiles = [
         of_devices(wired_tile),
         of_devices(wireless_tile),
         of_devices(bluetooth_tile),
         of_devices(tunnels_tile),
         of_devices(power_mode_tile),
-        Some(night_light),
-        Some(dark_style),
-        Some(do_not_disturb),
+        night_light,
+        dark_style,
+        do_not_disturb,
         of_devices(airplane_tile),
-        devices.and_then(|devices| rotation_tile(devices, switches.is_rotation_locked)),
+        rotation.and_then(|(devices, switches)| rotation_tile(devices, switches.is_rotation_locked)),
         of_devices(keyboard_light_tile),
-        Some(side_by_side),
+        side_by_side,
     ];
     tiles.into_iter().flatten().collect()
 }

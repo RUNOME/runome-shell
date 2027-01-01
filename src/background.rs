@@ -135,7 +135,7 @@ fn draw(motif: &Motif, screen: Size, radius: f32, painter: &Painter) -> Texture 
 }
 
 /// Draws a small picture of one color, to be stretched over an area.
-fn plain(color: Color) -> Texture {
+pub fn plain(color: Color) -> Texture {
     let size = Size::new(1.0, 1.0);
     let mut canvas = Canvas::new(size, 1.0);
     canvas.fill(Rect::from_size(size), color);

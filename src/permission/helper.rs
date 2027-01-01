@@ -12,11 +12,12 @@ use std::{
 
 use tracing::{debug, warn};
 
-use super::Wake;
+use super::{Wake, login_rules};
 
 const SOCKET: &str = "/run/polkit/agent-helper.socket";
 /// Where distributions without the socket keep the program.
-const PROGRAMS: [&str; 3] = [
+const PROGRAMS: [&str; 4] = [
+    "/run/wrappers/bin/polkit-agent-helper-1",
     "/usr/lib/polkit-1/polkit-agent-helper-1",
     "/usr/libexec/polkit-agent-helper-1",
     "/usr/libexec/polkit-1/polkit-agent-helper-1",
@@ -40,6 +41,8 @@ pub enum HelperMessage {
 pub struct HelperPlaces {
     pub socket: PathBuf,
     pub programs: Vec<PathBuf>,
+    /// The folders with the login rules that the helper follows.
+    pub rules: Vec<PathBuf>,
 }
 
 impl Default for HelperPlaces {
@@ -47,6 +50,7 @@ impl Default for HelperPlaces {
         Self {
             socket: SOCKET.into(),
             programs: PROGRAMS.map(PathBuf::from).to_vec(),
+            rules: login_rules::folders(),
         }
     }
 }

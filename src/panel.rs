@@ -134,7 +134,11 @@ fn layout(content: &PanelContent, painter: &mut Painter) -> PanelLayout {
     let letters = content.layout.as_ref();
     let letters = letters.map(|letters| painter.text.measure(letters, clock_style()).width.ceil());
     PanelLayout {
-        activities: button(EDGE_MARGIN, dots),
+        activities: if content.workspace_count == 0 {
+            Rect::default()
+        } else {
+            button(EDGE_MARGIN, dots)
+        },
         clock: button((content.width - clock) / 2.0 - BUTTON_PADDING, clock),
         system,
         recording: sign(recording),
@@ -280,11 +284,20 @@ impl Panel {
     pub fn paint(&mut self, content: PanelContent, painter: &mut Painter, scene: &mut Scene) -> PanelLayout {
         let places = layout(&content, painter);
         let whole = Rect::new(0.0, 0.0, content.width, PANEL_HEIGHT);
+        let has_workspaces = content.workspace_count > 0;
         let texture = self.picture.get(content, |content| draw(content, &places, painter));
         scene.picture(&texture, whole, 1.0);
-        scene.target(places.activities, Target::Activities);
+        if has_workspaces {
+            // The corner of the screen is the easiest place to hit.
+            let corner = Rect::new(0.0, 0.0, places.activities.right(), PANEL_HEIGHT);
+            scene.target(corner, Target::Activities);
+        }
         scene.target(places.clock, Target::Clock);
-        scene.target(places.system, Target::SystemMenu);
+        let system_width = whole.right() - places.system.x;
+        scene.target(
+            Rect::new(places.system.x, 0.0, system_width, PANEL_HEIGHT),
+            Target::SystemMenu,
+        );
         if let Some(sign) = places.sharing {
             scene.target(sign, Target::StopSharing);
         }

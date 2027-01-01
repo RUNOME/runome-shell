@@ -12,7 +12,9 @@ use rtk::{
 use super::{Menu, RunomeShell};
 use crate::{
     dialog_parts::Spoken,
+    entry_dialog::EntryDialog,
     panel::clock_text,
+    stuck_dialog::StuckDialog,
     system_menu::slider_name,
     targets::{SliderKind, SubMenu, Target},
 };
@@ -231,7 +233,8 @@ impl RunomeShell {
         self.dialog
             .as_ref()
             .map(|dialog| dialog.spoken())
-            .or_else(|| self.run_dialog.as_ref().map(|dialog| dialog.spoken()))
+            .or_else(|| self.entry_dialog.as_ref().map(EntryDialog::spoken))
+            .or_else(|| self.stuck_dialog.as_ref().map(StuckDialog::spoken))
             .or_else(permission)
             .or_else(|| self.sharing.as_ref()?.spoken())
     }
@@ -320,6 +323,10 @@ impl RunomeShell {
             Target::PreviousMonth => "Previous Month",
             Target::NextMonth => "Next Month",
             Target::Today => "Go to Today",
+            Target::AddEvent => "Add Event",
+            Target::RemoveEvent(_) => "Remove Event",
+            Target::WorldClocks => "World Clocks",
+            Target::Weather => "Weather",
             Target::ScreenshotButton => "Take Screenshot",
             Target::BatteryButton => return Some(Words::button(self.spoken_battery())),
             Target::SubMenu(list) => list_name(list),

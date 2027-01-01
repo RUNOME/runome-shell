@@ -9,6 +9,7 @@ use super::{
     Wake,
     agent::PermissionRequest,
     helper::{Helper, HelperMessage, HelperPlaces},
+    login_rules,
 };
 use crate::{
     dialog_parts::{self, Buttons, PADDING, Spoken, SpokenField, TITLE_HEIGHT, draw_frame},
@@ -44,8 +45,12 @@ pub struct PermissionDialog {
     places: HelperPlaces,
     wake: Wake,
     helper: Option<Helper>,
+    /// Whether the dialog can ask for the password before the helper starts.
+    is_password_only: bool,
     stage: Stage,
     typed: Zeroizing<String>,
+    /// The password for a helper that has not asked for it yet.
+    early_answer: Option<Zeroizing<String>>,
     note: String,
     has_answered: bool,
 }
@@ -77,21 +82,42 @@ impl Content {
 impl PermissionDialog {
     pub fn new(request: PermissionRequest, places: HelperPlaces, wake: Wake) -> Self {
         let mut dialog = Self {
+            is_password_only: login_rules::want_only_a_password(&places.rules),
             request,
             places,
             wake,
             helper: None,
             stage: Stage::Waiting,
             typed: typing::empty_text(),
+            early_answer: None,
             note: String::new(),
             has_answered: false,
         };
-        dialog.start_helper();
+        dialog.ask();
         dialog
     }
 
     pub fn is_for(&self, cookie: &str) -> bool {
         self.request.cookie == cookie
+    }
+
+    #[cfg(test)]
+    pub fn has_helper(&self) -> bool {
+        self.helper.is_some()
+    }
+
+    /// Asks for the password, or lets the helper ask for what it wants.
+    fn ask(&mut self) {
+        if !self.is_password_only {
+            self.start_helper();
+            return;
+        }
+        // A helper that gets no answer counts as a wrong password, and a few of them lock the account.
+        self.helper = None;
+        self.stage = Stage::Asking {
+            hint: "Password".to_owned(),
+            is_secret: true,
+        };
     }
 
     fn start_helper(&mut self) {
@@ -109,6 +135,7 @@ impl PermissionDialog {
 
     fn fail(&mut self) {
         self.helper = None;
+        self.early_answer = None;
         self.stage = Stage::Failed;
         self.typed = typing::empty_text();
         if self.note.is_empty() {
@@ -120,6 +147,10 @@ impl PermissionDialog {
     pub fn follow(&mut self) -> bool {
         while let Some(message) = self.helper.as_ref().and_then(Helper::message) {
             match message {
+                HelperMessage::Question { is_secret: true, .. } if self.early_answer.is_some() => {
+                    self.typed = self.early_answer.take().unwrap_or_else(typing::empty_text);
+                    self.answer();
+                }
                 HelperMessage::Question { text, is_secret } => {
                     let hint = text.trim_end_matches([':', ' ']).to_owned();
                     self.stage = Stage::Asking { hint, is_secret };
@@ -132,7 +163,7 @@ impl PermissionDialog {
                     if self.note.is_empty() {
                         "That did not work. Try again.".clone_into(&mut self.note);
                     }
-                    self.start_helper();
+                    self.ask();
                 }
             }
         }
@@ -150,9 +181,17 @@ impl PermissionDialog {
             Stage::Waiting => {}
             Stage::Failed => {
                 self.note.clear();
+                self.ask();
+            }
+            Stage::Asking { .. } if self.helper.is_none() => {
+                self.note.clear();
+                self.early_answer = Some(typing::take(&mut self.typed));
                 self.start_helper();
             }
-            Stage::Asking { .. } => self.answer(),
+            Stage::Asking { .. } => {
+                self.note.clear();
+                self.answer();
+            }
         }
     }
 
@@ -160,7 +199,6 @@ impl PermissionDialog {
         let Some(helper) = &mut self.helper else {
             return;
         };
-        self.note.clear();
         self.stage = Stage::Waiting;
         self.has_answered = true;
         if let Err(error) = helper.answer(&typing::take(&mut self.typed)) {

@@ -1,8 +1,8 @@
 //! The applications in the dock before the user pins any.
 
-use std::{fs, process::Command};
+use std::{fs, process::Command, time::Duration};
 
-use rtk::{apps::AppSystem, file_apps};
+use rtk::{apps::AppSystem, file_apps, programs::output_within};
 use tracing::{debug, info};
 
 /// Where GNOME keeps the applications the user pinned there.
@@ -61,7 +61,9 @@ fn plasma_names(text: &str) -> Vec<String> {
 }
 
 fn from_gnome() -> Vec<String> {
-    match Command::new("dconf").args(["read", GNOME_FAVORITES]).output() {
+    // The desktop waits for this while it starts.
+    const LIMIT: Duration = Duration::from_secs(2);
+    match output_within(Command::new("dconf").args(["read", GNOME_FAVORITES]), "", LIMIT) {
         Ok(output) => quoted_names(&String::from_utf8_lossy(&output.stdout)),
         Err(error) => {
             debug!(%error, "There are no favorites of GNOME");

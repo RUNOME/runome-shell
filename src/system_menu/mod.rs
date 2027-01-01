@@ -5,12 +5,12 @@ mod layout;
 mod lists;
 mod tiles;
 
-use rtk::Rect;
+use rtk::{Rect, Size};
 
 pub use self::{
     drawing::draw_level,
-    lists::{List, RowAction, list},
-    tiles::{Switches, Tile, tiles},
+    lists::{List, RowAction, Ways, list, use_device},
+    tiles::{Switches, Tile, assistance_tiles, tiles},
 };
 use self::{
     drawing::draw_menu,
@@ -46,6 +46,9 @@ pub struct SystemContent {
     pub look: Look,
     pub battery: Option<Battery>,
     pub hovered: Option<Target>,
+    /// Whether there is a row of buttons at the top.
+    pub has_buttons: bool,
+    pub can_capture: bool,
     pub can_lock: bool,
     pub has_settings: bool,
     pub sliders: Vec<Slider>,
@@ -148,8 +151,19 @@ impl SystemMenu {
         painter: &mut Painter,
         scene: &mut Scene,
     ) {
+        self.paint_at(content, |size| menu_rect(button, size, screen_width), painter, scene);
+    }
+
+    /// Shows the menu somewhere else than below the panel.
+    pub fn paint_at(
+        &mut self,
+        content: SystemContent,
+        place: impl FnOnce(Size) -> Rect,
+        painter: &mut Painter,
+        scene: &mut Scene,
+    ) {
         let places = system_layout(&content, painter);
-        let rect = menu_rect(button, places.size, screen_width);
+        let rect = place(places.size);
         Self::add_targets(&content, &places, |place, target| {
             scene.target(place.translated(rect.x, rect.y), target);
         });
@@ -183,10 +197,12 @@ mod tests {
             },
             battery: None,
             hovered: None,
+            has_buttons: true,
+            can_capture: true,
             can_lock: false,
             has_settings: false,
             sliders: Vec::new(),
-            tiles: tiles(None, switches),
+            tiles: tiles(None, Some(switches)),
             list,
         }
     }
@@ -210,7 +226,7 @@ mod tests {
     fn an_open_list_moves_what_is_below_and_takes_every_click() {
         let mut painter = Painter::new();
         let closed = system_layout(&content(None), &mut painter);
-        let open = content(list(SubMenu::Leave, None, true, false));
+        let open = content(list(SubMenu::Leave, None, Ways::All, false));
         let places = system_layout(&open, &mut painter);
         let card = places.list.as_ref().expect("the list is open").card;
         assert!(card.bottom() < places.tiles[0].y);

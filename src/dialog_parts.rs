@@ -7,7 +7,7 @@ use rtk::{
 };
 
 use crate::{
-    painter::{Painter, TEXT_SIZE},
+    painter::{Painter, SMALL_TEXT_SIZE, TEXT_SIZE},
     prompt::Entered,
     scene::Scene,
     targets::Target,
@@ -178,4 +178,26 @@ pub fn place(dialog: &Texture, size: Size, screen: Size, shade: &Texture, scene:
 pub fn shade_screen(screen: Size, shade: &Texture, scene: &mut Scene) {
     scene.picture(shade, Rect::from_size(screen), SHADE_OPACITY);
     scene.target(Rect::from_size(screen), Target::Surface);
+}
+/// Draws a question with a title and two lines that explain it.
+pub fn draw_message(
+    size: Size,
+    title: &str,
+    (first, second): (&str, &str),
+    buttons: Buttons,
+    hovered: Option<Target>,
+    painter: &mut Painter,
+) -> Texture {
+    const LINE_HEIGHT: f32 = 24.0;
+    const LINE_SPACING: f32 = 6.0;
+    let palette = painter.palette();
+    let mut canvas = draw_frame(size, title, buttons, hovered, painter);
+    let top = PADDING + TITLE_HEIGHT + LINE_SPACING;
+    let first_line = Rect::new(PADDING, top, size.width - PADDING * 2.0, LINE_HEIGHT);
+    let normal = TextStyle::new(TEXT_SIZE, palette.text).align(Align::Center);
+    painter.text.draw(&mut canvas, first, first_line, normal);
+    let small = TextStyle::new(SMALL_TEXT_SIZE, palette.dim_text).align(Align::Center);
+    let second_line = first_line.translated(0.0, LINE_HEIGHT);
+    painter.text.draw(&mut canvas, second, second_line, small);
+    Texture::new(&canvas)
 }

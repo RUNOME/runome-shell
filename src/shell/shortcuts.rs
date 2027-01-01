@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// How soon the second press of Super has to follow to go on to the applications.
-const DOUBLE_PRESS_TIME: Duration = Duration::from_millis(400);
+pub(super) const DOUBLE_PRESS_TIME: Duration = Duration::from_millis(400);
 /// How long a switcher waits for the next press when no modifier is held.
 const CHOICE_TIME: Duration = Duration::from_millis(1500);
 /// The power button also wakes the computer, which must not send it back to sleep.
@@ -519,6 +519,20 @@ mod tests {
         assert!(shell.overview.is_grid_open());
         shell.super_pressed(start + DOUBLE_PRESS_TIME * 4);
         assert!(!shell.overview.is_open());
+    }
+
+    #[test]
+    fn a_double_click_in_the_corner_opens_the_applications() {
+        let mut shell = shell();
+        let start = Instant::now();
+        shell.click_corner(start);
+        assert!(shell.overview.is_open() && !shell.overview.is_grid_open());
+        shell.click_corner(start + DOUBLE_PRESS_TIME / 2);
+        assert!(shell.overview.is_grid_open());
+        shell.click_corner(start + DOUBLE_PRESS_TIME);
+        assert!(!shell.overview.is_open(), "a third click starts over");
+        shell.click_corner(start + DOUBLE_PRESS_TIME * 4);
+        assert!(shell.overview.is_open() && !shell.overview.is_grid_open());
     }
 
     #[test]
